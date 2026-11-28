@@ -422,7 +422,7 @@ def indicator_controls():
 # ---------------- sidebar ----------------
 sb = st.sidebar
 sb.header("Scan settings")
-uni = sb.selectbox("Universe", [*LISTS, "Custom list"])
+uni = sb.selectbox("Universe", [*LISTS, "Custom list"], index=list(LISTS).index("Nifty 50"))
 sector, syms = {}, []
 if uni == "Custom list":
     txt = sb.text_area("NSE symbols, comma separated", "RELIANCE, TCS, INFY, HDFCBANK")
@@ -436,14 +436,14 @@ else:
     if secs:
         u = u[u["Industry"].isin(secs)]
     syms, sector = list(u["Symbol"]), dict(zip(u["Symbol"], u["Industry"]))
-tf = sb.radio("Scan timeframe", TFS, horizontal=True)
+tf = sb.radio("Scan timeframe", TFS, index=TFS.index("Weekly"), horizontal=True)
 rec = sb.select_slider("Completed in the last N candles", [1, 3, 5, 10], 3)
 k = {"High (more patterns)": 3, "Medium": 5, "Low (cleaner)": 8}[sb.selectbox("Sensitivity", ["High (more patterns)", "Medium", "Low (cleaner)"], 1)]
 cf = sb.slider("Min confidence", 50, 90, 60)
 ctx = sb.checkbox("Require trend context", True)
-vol = sb.checkbox("Volume confirmation (1.2x 20-bar average)")
+vol = sb.checkbox("Volume confirmation (1.2x 20-bar average)", True)
 liq = sb.number_input("Min traded value (Rs Cr/day)", 0.0, value=0.0)
-bias = sb.multiselect("Bias", list(BL.values()), list(BL.values()))
+bias = sb.multiselect("Bias", list(BL.values()), [BL["up"]])
 types = sb.multiselect("Pattern type", ["Candlestick", "Chart pattern"], ["Candlestick", "Chart pattern"])
 pats = sb.multiselect("Patterns", ALL_NAMES, ALL_NAMES)
 go_ = sb.button("Run scan", type="primary", use_container_width=True)
