@@ -477,8 +477,8 @@ if ev.selection.rows:
     sel = (ev.selection.rows[0], r["Symbol"], r["Pattern"], scan_tf)
     if st.session_state.get("sel") != sel:  # a different signal opens on the timeframe it was found on
         st.session_state["sel"], st.session_state["view_tf"] = sel, scan_tf
+    indicator_controls()    
     st.radio("Chart timeframe", TFS, key="view_tf", horizontal=True, format_func=lambda t: f"{t} (scanned)" if t == scan_tf else t,
              help="Switch the chart between Daily, Weekly and Monthly. Nothing is rescanned; the signal list stays as it is.")
-    indicator_controls()
     draw(r["Symbol"], st.session_state["view_tf"], r["_p"], px, st.session_state.get("inds", []), scan_tf, st.session_state.get("ind_cfg", {}))
     st.write(f"**{r['Bias']}** · {r['Expect']}. Signals are for review, not predictions.")
