@@ -265,17 +265,19 @@ def expect(p):
 #   candles: (name, o, h, l, c) candlestick series drawn in the panel (HARSI)
 #   draw: optional callable(fig, row) for sub-panels that fundamentals.py draws itself (EPS, Quarterly results)
 EVENTS = "Events (E / D / S)"
+VOL_PROFILE = "Volume profile (POC, value area)"
+VP_PROFILES = ["Weekly", "Monthly"]
 INDICATORS = {
     "Trend": ["20 EMA", "50 SMA", "200 SMA", "ADX (14)"],
     "Momentum": ["RSI (14)", "HARSI (14,7)", "MACD (12,26,9)", "Stochastic (14,3,3)"],
     "Volume": ["Volume + 20-bar avg", "OBV", "CMF (20)"],
     "Volatility": ["Bollinger Bands (20,2)", "ATR (14)"],
-    "Key levels": ["Support / Resistance", "Fibonacci retracement"],
+    "Key levels": ["Support / Resistance", "Fibonacci retracement", VOL_PROFILE],
     "Context": ["Relative strength vs Nifty 50", "Nifty 50 trend (50/200 SMA)", "India VIX"],
     "Fundamentals & events": [EVENTS, "EPS", "Quarterly results", "Key stats"],
 }
 # indicators drawn on top of the price chart; every other indicator gets its own panel below it (and can be moved up/down)
-ON_PRICE = {"20 EMA", "50 SMA", "200 SMA", "Bollinger Bands (20,2)", "Support / Resistance", "Fibonacci retracement", EVENTS}
+ON_PRICE = {"20 EMA", "50 SMA", "200 SMA", "Bollinger Bands (20,2)", "Support / Resistance", "Fibonacci retracement", VOL_PROFILE, EVENTS}
 # "Fundamentals & events" items come from Yahoo (fundamentals.py), not from indicator(). Key stats is a card under the chart, not a panel.
 FUND = {EVENTS, "EPS", "Quarterly results", "Key stats"}
 CARD = {"Key stats"}
@@ -295,6 +297,7 @@ p_multi = lambda label, d, opts: dict(t="multi", label=label, d=d, opts=list(opt
 p_color = lambda label, d: dict(t="color", label=label, d=d)
 MA_TYPES = ["EMA", "SMA"]
 EVENT_KINDS = ["Earnings", "Dividend", "Split / bonus"]  # same names as fundamentals.EV
+VP_PARTS = ["Histogram", "High-volume zones", "Low-volume gaps"]
 _ob = lambda d: p_int("Overbought level", d, 50, 99)
 _os = lambda d: p_int("Oversold level", d, 1, 50)
 PARAMS = {
@@ -316,6 +319,11 @@ PARAMS = {
     "Support / Resistance": dict(look=p_int("Look-back (bars)", 250, 50, 1000), k=p_int("Swing strength (bars each side)", 4, 2, 12),
                                  tol=p_float("Zone width (%)", 1.5, .3, 5.0), touches=p_int("Min touches", 2, 2, 8), per=p_int("Levels per side", 3, 1, 8)),
     "Fibonacci retracement": dict(look=p_int("Look-back (bars)", 250, 50, 1000), k=p_int("Swing strength (bars each side)", 4, 2, 12)),
+    VOL_PROFILE: dict(main=p_sel("POC / value area / histogram from", "Weekly", VP_PROFILES), zones=p_multi("High-volume zones from", VP_PROFILES, VP_PROFILES),
+                      weeks=p_int("Weekly look-back (weeks)", 52, 13, 156), months=p_int("Monthly look-back (months)", 36, 12, 60),
+                      rows=p_int("Price rows", 50, 20, 120), va=p_int("Value area (% of volume)", 70, 50, 90),
+                      hvn=p_float("High volume: at least (x average row)", 1.3, 1.0, 3.0), lvn=p_float("Low volume: at most (x average row)", .5, .1, .9),
+                      show=p_multi("Show", VP_PARTS, VP_PARTS)),
     "Relative strength vs Nifty 50": dict(n=p_int("Average length", 20, 2, 200)),
     "Nifty 50 trend (50/200 SMA)": dict(fast=p_int("Short SMA", 50, 2, 300), slow=p_int("Long SMA", 200, 3, 500)),
     "India VIX": dict(n=p_int("Average length", 20, 2, 200)),
@@ -506,3 +514,214 @@ def indicator(df, name, ref=None, start=None, cfg=None):
         return _sp(False, "India VIX", [("India VIX", rf, "#c43d2f", 1.5, "solid"), (f"VIX avg ({P['n']})", rf.rolling(int(P["n"])).mean(), "#222222", 1, "solid")])
 
     return _sp(True, msg="unknown indicator")
+
+
+# ---------- volume profile ----------
+# Volume-by-price from the daily Yahoo OHLCV the app already downloads: POC, value area, high / low volume zones.
+# APPROXIMATE: daily bars do not say at which prices the volume traded, so each day's volume is spread evenly across its
+# low-high range. There is no buy / sell split. Like the indicators above, it only runs when it is added to a chart.
+# profile name -> (setting that holds its look-back, pandas DateOffset unit, zone fill, text colour)
+# The zone colours are deliberately not the green / red of Support / Resistance, so an overlap of the two is easy to see.
+_VP_STYLE = {"Weekly": ("weeks", "weeks", "#e08a00", "#9a5f00"), "Monthly": ("months", "months", "#7a2fbf", "#5b218f")}
+VP_TAG = "vp"  # name on the shapes that app.py's y-axis refit script must ignore (otherwise the histogram would squash the candles)
+VP_HIST_W = .28  # the longest histogram row, as a share of the chart width
+
+
+# ----- volume profile: calculation
+def vp_profile(d, rows=50):
+    """Volume per price row for the daily bars d. Returns (edges, vol): rows + 1 price edges and the volume in each row, or None."""
+    d = d[["High", "Low", "Volume"]].dropna()
+    d = d[d.Volume > 0]
+    if d.empty:
+        return None
+    h, l, v = (d[x].to_numpy(dtype=float) for x in ["High", "Low", "Volume"])
+    bot, top = l.min(), h.max()
+    if not top > bot:
+        return None
+    edges = np.linspace(bot, top, rows + 1)
+    rng = h - l
+    # share of each bar's range that falls in each row (bars x rows)
+    part = np.clip(np.minimum(h[:, None], edges[None, 1:]) - np.maximum(l[:, None], edges[None, :-1]), 0, None)
+    share = np.divide(part, rng[:, None], out=np.zeros_like(part), where=rng[:, None] > 0)
+    flat = np.flatnonzero(rng <= 0)  # a bar with a single price puts all its volume in that price's row
+    share[flat, np.clip(np.searchsorted(edges, l[flat], side="right") - 1, 0, rows - 1)] = 1.0
+    return edges, v @ share
+
+
+def vp_value_area(vol, pct=.70):
+    """(first row, last row, POC row). Starts at the busiest row and keeps adding the busier neighbour until pct of all volume is inside."""
+    poc = int(np.argmax(vol))
+    a = b = poc
+    total, got = vol.sum(), vol[poc]
+    while got < pct * total - 1e-9 and (a > 0 or b < len(vol) - 1):
+        below = vol[a - 1] if a > 0 else -1.0
+        above = vol[b + 1] if b < len(vol) - 1 else -1.0
+        if above >= below:
+            b += 1
+            got += above
+        else:
+            a -= 1
+            got += below
+    return a, b, poc
+
+
+def _vp_runs(mask):
+    """(first, last) row of each unbroken stretch of True."""
+    i = np.flatnonzero(mask)
+    if not len(i):
+        return []
+    cut = np.flatnonzero(np.diff(i) > 1) + 1
+    return [(int(g[0]), int(g[-1])) for g in np.split(i, cut)]
+
+
+def vp_nodes(vol, hi_x=1.3, lo_x=.5):
+    """High- and low-volume rows. Volumes are lightly smoothed (3 rows) so one odd row does not make or split a zone, then
+    compared with the average row. Returns two boolean arrays (high, low)."""
+    p = np.pad(vol, 1, mode="edge")
+    sm = (p[:-2] + 2 * p[1:-1] + p[2:]) / 4
+    avg = vol.mean()
+    return sm >= hi_x * avg, sm <= lo_x * avg
+
+
+def vp_build(daily, kind, cfg):
+    """One profile (Weekly or Monthly look-back) as a dict, or None when there is no usable volume in the window."""
+    key, unit, _, _ = _VP_STYLE[kind]
+    span = int(cfg[key])
+    start = daily.index[-1] - pd.DateOffset(**{unit: span})
+    d = daily[daily.index > start]
+    res = vp_profile(d, int(cfg["rows"]))
+    if res is None:
+        return None
+    edges, vol = res
+    a, b, poc = vp_value_area(vol, cfg["va"] / 100)
+    high, low = vp_nodes(vol, cfg["hvn"], cfg["lvn"])
+    zone = lambda r: (float(edges[r[0]]), float(edges[r[1] + 1]))
+    hv = [zone(r) for r in _vp_runs(high)]
+    lv = [zone(r) for r in _vp_runs(low)]
+    gaps = [zone(r) for r in _vp_runs(low) if r[0] > 0 and r[1] < len(vol) - 1]  # thin areas with traded prices on both sides
+    return dict(kind=kind, span=span, unit=unit, edges=edges, vol=vol, poc=float((edges[poc] + edges[poc + 1]) / 2),
+                val=float(edges[a]), vah=float(edges[b + 1]), va_rows=(a, b), poc_row=poc, high=high, low=low, hv=hv, lv=lv, gaps=gaps,
+                short=daily.index[0] > start + pd.Timedelta(days=10), first=d.index[0])
+
+
+# ----- volume profile: context for the selected pattern
+def _vp_rs(x):
+    return f"Rs {x:,.1f}"
+
+
+def _vp_zr(z):
+    return f"Rs {z[0]:,.1f}–{z[1]:,.1f}"
+
+
+def _vp_overlap(zones, a, b):
+    return sum(max(0.0, min(z1, b) - max(z0, a)) for z0, z1 in zones)
+
+
+def _vp_ahead(pr, last, up, target):
+    """What lies between the latest close and higher (up=True) or lower prices in one profile."""
+    inside = next((z for z in pr["hv"] if z[0] <= last <= z[1]), None)
+    here = next((z for z in pr["lv"] if z[0] <= last <= z[1]), None)
+    side = sorted((z for z in pr["hv"] if (z[0] > last if up else z[1] < last)), key=lambda z: z[0] if up else -z[1])
+    nxt = side[0] if side else None
+    edge = None if nxt is None else (nxt[0] if up else nxt[1])  # the side of the next zone that price reaches first
+    top, bot = float(pr["edges"][-1]), float(pr["edges"][0])
+    word = "above" if up else "below"
+    bits = []
+    if inside:
+        bits.append(f"price is **inside a high-volume zone** ({_vp_zr(inside)}), where moves often slow down or chop")
+    elif here:
+        bits.append(f"price is in a **low-volume area** ({_vp_zr(here)}), where there is little traded history to slow it")
+    reach = edge if edge is not None else (top if up else bot)
+    thin = [(max(z[0], min(last, reach)), min(z[1], max(last, reach))) for z in pr["lv"]]
+    thin = [z for z in thin if z[1] > z[0]]
+    if thin and not here:
+        z = min(thin, key=lambda z: z[0] if up else -z[1])
+        bits.append(f"a **low-volume gap** lies {word} at {_vp_zr(z)}")
+    if nxt:
+        clear = "" if thin or here else ", with no low-volume gap before it"
+        bits.append(f"the next high-volume zone {word} is {_vp_zr(nxt)}, {abs(edge / last - 1) * 100:.1f}% away{clear}")
+    elif (last >= top) if up else (last <= bot):
+        bits.append(f"price is {'at or above the highest' if up else 'at or below the lowest'} price in this window, so there is no volume history {word}")
+    else:
+        bits.append(f"there is no further high-volume zone {word} in this window")
+    if target:
+        if (target <= last) if up else (target >= last):
+            bits.append(f"the pattern target {_vp_rs(target)} has already been reached")
+        else:
+            a, b = sorted((last, target))
+            size = b - a
+            fh, fl = _vp_overlap(pr["hv"], a, b) / size, _vp_overlap(pr["lv"], a, b) / size
+            out = max(0.0, b - max(a, top)) / size if up else max(0.0, min(b, bot) - a) / size
+            txt = f"of the price range to the target {_vp_rs(target)}, {fh * 100:.0f}% is high-volume and {fl * 100:.0f}% low-volume"
+            if out > .005:
+                txt += f" ({out * 100:.0f}% is outside the prices traded in this window)"
+            bits.append(txt)
+    return f"**{pr['kind']}**, looking {word}: " + "; ".join(bits) + "."
+
+
+def vp_context(profiles, last, p):
+    """Readable lines on the room ahead of the selected pattern p. A bullish pattern looks up, a bearish one down, a neutral one both ways."""
+    ways = {"up": [True], "dn": [False]}.get(p["b"], [True, False])
+    return [_vp_ahead(pr, last, up, p.get("tg") if p["b"] != "ne" else None) for pr in profiles for up in ways]
+
+
+# ----- volume profile: chart
+def _vp_hist(fig, row, pr):
+    """Horizontal volume-by-price bars along the left edge of the price panel. Drawn as shapes: x is a share of the width, so they stay
+    put while the chart is panned."""
+    a, b = pr["va_rows"]
+    peak = pr["vol"].max()
+    shapes = []
+    for i, v in enumerate(pr["vol"]):
+        if v <= 0:
+            continue
+        y0, y1 = float(pr["edges"][i]), float(pr["edges"][i + 1])
+        gap = (y1 - y0) * .08
+        colr, op = ("#d6336c", .75) if i == pr["poc_row"] else (("#2a6fdb", .38) if a <= i <= b else ("#888888", .28))
+        shapes.append(dict(type="rect", xref="x domain", yref="y" if row == 1 else f"y{row}", x0=0, x1=float(VP_HIST_W * v / peak),
+                           y0=y0 + gap, y1=y1 - gap, fillcolor=colr, opacity=op, line=dict(width=0), layer="below", name=VP_TAG))
+    fig.update_layout(shapes=list(fig.layout.shapes) + shapes)
+
+
+def _vp_draw(fig, row, main, profiles, cfg, last):
+    show = cfg["show"]
+    if "Histogram" in show:
+        _vp_hist(fig, row, main)
+    if "Low-volume gaps" in show:
+        for y0, y1 in main["gaps"]:
+            fig.add_shape(type="rect", xref="x domain", yref="y", x0=0, x1=1, y0=y0, y1=y1, fillcolor="#888888", opacity=.09, line_width=0,
+                          layer="below", name=VP_TAG)
+    if "High-volume zones" in show:
+        for pr in profiles:
+            _, _, fill, ink = _VP_STYLE[pr["kind"]]
+            for y0, y1 in pr["hv"]:
+                role = "support" if y1 < last else "resistance" if y0 > last else "price inside"
+                fig.add_hrect(y0=y0, y1=y1, fillcolor=fill, opacity=.13, line=dict(width=1, color=fill, dash="dot"), layer="below",
+                              annotation_text=f"{pr['kind']} high volume · {role}", annotation_font=dict(size=10, color=ink),
+                              annotation_position="top right" if pr["kind"] == "Weekly" else "bottom right", row=row, col=1)
+    tag = main["kind"][0]  # W or M
+    for key, lab, colr, w, dash in (("poc", "POC", "#d6336c", 1.8, "solid"), ("vah", "VAH", "#2a6fdb", 1.2, "dash"), ("val", "VAL", "#2a6fdb", 1.2, "dash")):
+        fig.add_hline(y=main[key], line=dict(color=colr, width=w, dash=dash), annotation_text=f"{tag} {lab} {main[key]:,.1f}",
+                      annotation_position="top left", annotation_font=dict(size=10, color=colr), row=row, col=1)
+
+
+def vp_spec(daily, cfg, p):
+    """Same dict shape as patterns.indicator() returns (an overlay on the price panel that draws itself), plus 'summary': the text shown
+    under the chart. daily is the stock's full daily OHLCV, whatever timeframe the chart shows. cfg is patterns.settings(VOL_PROFILE, ...)."""
+    base = dict(on_price=True, title="", lines=[], bars=[], hl=[], bands=[], yr=None, msg=None, draw=None, summary=None)
+    wanted = [k for k in VP_PROFILES if k == cfg["main"] or k in cfg["zones"]]
+    built = {k: vp_build(daily, k, cfg) for k in wanted}
+    main = built.get(cfg["main"])
+    if main is None:
+        return dict(base, msg="no traded volume in the look-back window")
+    zoned = [built[k] for k in VP_PROFILES if k in cfg["zones"] and built.get(k)]
+    shown = [main] + [pr for pr in zoned if pr is not main]
+    last = float(daily.Close.iloc[-1])
+    levels = []
+    for pr in sorted(shown, key=lambda x: VP_PROFILES.index(x["kind"])):
+        since = f" (history starts {pr['first']:%d %b %Y}, shorter than the look-back)" if pr["short"] else ""
+        hv = ", ".join(_vp_zr(z) for z in pr["hv"]) or "none"
+        levels.append(f"**{pr['kind']} profile**, last {pr['span']} {pr['unit']}{since}: POC {_vp_rs(pr['poc'])} · value area "
+                      f"{_vp_zr((pr['val'], pr['vah']))} ({cfg['va']}%) · high-volume zones: {hv}")
+    summary = dict(last=last, levels=levels, ahead=vp_context(sorted(shown, key=lambda x: VP_PROFILES.index(x["kind"])), last, p))
+    return dict(base, summary=summary, draw=lambda fig, row: _vp_draw(fig, row, main, zoned, cfg, last))

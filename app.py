@@ -15,8 +15,8 @@ import streamlit.components.v1 as components
 import yfinance as yf
 
 import fundamentals as fm
-from patterns import (ALL_NAMES, BL, CANDLE_NAMES, CARD, CHART_NAMES, EVENTS, FUND, INDICATORS, NO_PANEL, ON_PRICE, PARAMS, REF, TV_DN, TV_UP, candles,
-                      chart_patterns, expect, indicator, label, settings)
+from patterns import (ALL_NAMES, BL, CANDLE_NAMES, CARD, CHART_NAMES, EVENTS, FUND, INDICATORS, NO_PANEL, ON_PRICE, PARAMS, REF, TV_DN, TV_UP, VOL_PROFILE,
+                      candles, chart_patterns, expect, indicator, label, settings, vp_spec)
 
 DATA = Path("data")
 DATA.mkdir(exist_ok=True)
@@ -164,7 +164,7 @@ function fit() {
     if (FIXED.indexOf(id) >= 0 || !e || e.mn > e.mx) return;
     var a = e.mn, b = e.mx, tol = Math.max(0.15 * Math.abs((a + b) / 2), 0.5 * (b - a));
     (fl.shapes || []).forEach(function (s) {  // keep nearby levels (targets, support/resistance, fib) in view
-      if (s.yref !== id) return;
+      if (s.yref !== id || s.name === 'vp') return;  // the volume-profile histogram and gap shading must not stretch the axis
       [s.y0, s.y1].forEach(function (y) {
         if (typeof y === 'number' && y >= e.mn - tol && y <= e.mx + tol) { a = Math.min(a, y); b = Math.max(b, y); }
       });
@@ -272,7 +272,10 @@ def draw(sym, tf, p, px, inds=(), scan_tf=None, cfgs=None):
         for nm in inds:
             if nm == EVENTS or nm in CARD:  # the E / D / S badges and the key-stats card are added below
                 continue
-            sp = fm.panel(nm, src, full.index, tf) if nm in FUND else indicator(full, nm, ref_close(REF[nm], tf) if nm in REF else None, v.index[0], cfgs.get(nm))
+            if nm == VOL_PROFILE:  # always built from the daily bars (the finest data we have), whatever timeframe is on screen
+                sp = vp_spec(px[sym], settings(nm, cfgs.get(nm)), p)
+            else:
+                sp = fm.panel(nm, src, full.index, tf) if nm in FUND else indicator(full, nm, ref_close(REF[nm], tf) if nm in REF else None, v.index[0], cfgs.get(nm))
             if sp["msg"]:
                 notes.append(f"{label(nm, cfgs.get(nm))}: {sp['msg']}")
             else:
@@ -327,8 +330,21 @@ def draw(sym, tf, p, px, inds=(), scan_tf=None, cfgs=None):
     if scan_tf != tf:
         st.caption(f"The pattern was found on the {scan_tf} chart; it is drawn here at the dates of its {scan_tf} bars, so lines and levels are approximate on {tf}.")
     _show(fig, 560 + 170 * nsub, fixed)
+    for _, sp in specs:
+        if sp.get("summary"):
+            _profile_card(sym, sp["summary"])
     if card:
         _stats_card(sym, card)
+
+
+def _profile_card(sym, s):
+    """Volume-profile levels and what lies ahead of the selected pattern, under the chart."""
+    with st.container(border=True):
+        st.caption(f"Volume profile · {sym} · latest close Rs {s['last']:,.1f} · approximate: each day's volume is spread evenly across its "
+                   "high-low range, with no buy / sell split.")
+        st.markdown("\n".join(f"- {x}" for x in s["levels"]))
+        st.markdown("**Room ahead of this pattern** (context, not a signal)")
+        st.markdown("\n".join(f"- {x}" for x in s["ahead"]))
 
 
 def _stats_card(sym, rows):
@@ -364,7 +380,9 @@ def _cfg_widget(name, key, sp):
     widget's state when it is not drawn, e.g. while no row is selected)."""
     wk = f"cfg_{name}_{key}"
     store = st.session_state.setdefault("ind_cfg", {}).setdefault(name, {})
-    st.session_state.setdefault(wk, store.get(key, sp["d"]))
+    # Re-assigned on every run, not just the first: Streamlit only sends a keyed widget's value to the browser on runs that assign it, so a
+    # settings popover opened after a later rerun would otherwise show minimums / blanks (and the next edit would apply them).
+    st.session_state[wk] = st.session_state.get(wk, store.get(key, sp["d"]))
     t, lab = sp["t"], sp["label"]
     if t == "int":
         v = st.number_input(lab, sp["lo"], sp["hi"], step=1, key=wk)
