@@ -1,0 +1,484 @@
+# pip3 install -r requirements.txt python3 -m streamlit run app.py
+"""Nifty pattern scanner. Run with:  streamlit run app.py"""
+import hashlib
+import json
+import pickle
+from datetime import date
+from pathlib import Path
+
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+import requests
+import streamlit as st
+import streamlit.components.v1 as components
+import yfinance as yf
+
+import fundamentals as fm
+from patterns import (ALL_NAMES, BL, CANDLE_NAMES, CARD, CHART_NAMES, EVENTS, FUND, INDICATORS, NO_PANEL, ON_PRICE, PARAMS, REF, TV_DN, TV_UP, candles,
+                      chart_patterns, expect, indicator, label, settings)
+
+DATA = Path("data")
+DATA.mkdir(exist_ok=True)
+BASE = "https://archives.nseindia.com/content/indices/ind_{}list.csv"
+LISTS = {"Nifty 500": "nifty500", "Nifty 100": "nifty100", "Nifty 50": "nifty50"}
+TFS = ["Daily", "Weekly", "Monthly"]
+RANK = {t: i for i, t in enumerate(TFS)}
+
+st.set_page_config(page_title="Nifty Pattern Scanner", layout="wide")
+
+
+@st.cache_data(ttl=86400)
+def load_universe(name):
+    f = DATA / f"{LISTS[name]}.csv"
+    try:
+        r = requests.get(BASE.format(LISTS[name]), headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        r.raise_for_status()
+        f.write_bytes(r.content)
+    except Exception:
+        if not f.exists():
+            return None
+    return pd.read_csv(f)
+
+
+@st.cache_resource(ttl=3600, show_spinner="Downloading price history (first run takes a few minutes)...")
+def load_prices(symbols: tuple):
+    key = hashlib.md5(",".join(symbols).encode()).hexdigest()[:10]
+    f = DATA / f"px_{key}_{date.today()}.pkl"
+    if f.exists():
+        return pickle.loads(f.read_bytes())
+    out = {}
+    for i in range(0, len(symbols), 100):
+        part = symbols[i:i + 100]
+        raw = yf.download([s + ".NS" for s in part], period="5y", interval="1d", group_by="ticker", auto_adjust=True, progress=False, threads=True)
+        if not isinstance(raw.columns, pd.MultiIndex):
+            raw = pd.concat({part[0] + ".NS": raw}, axis=1)
+        for s in part:
+            try:
+                d = raw[s + ".NS"].dropna(subset=["Close"])[["Open", "High", "Low", "Close", "Volume"]]
+            except KeyError:
+                continue
+            if len(d) > 60:
+                out[s] = d
+    f.write_bytes(pickle.dumps(out))
+    return out
+
+
+def tf_df(d, tf, n=250):
+    if tf == "Daily":
+        return d.tail(n) if n else d
+    try:
+        r = d.resample("W-FRI" if tf == "Weekly" else "ME")
+    except ValueError:  # older pandas
+        r = d.resample("W-FRI" if tf == "Weekly" else "M")
+    out = r.agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
+    return out.tail(n) if n else out
+
+
+@st.cache_data(ttl=3600)
+def load_ref(ticker):
+    """Nifty 50 / India VIX history. Only downloaded when a context indicator is added to a chart."""
+    try:
+        raw = yf.download(ticker, period="5y", interval="1d", auto_adjust=True, progress=False)
+        if isinstance(raw.columns, pd.MultiIndex):
+            raw.columns = raw.columns.get_level_values(0)
+        d = raw[["Open", "High", "Low", "Close", "Volume"]].dropna(subset=["Close"])
+        if d.index.tz is not None:
+            d.index = d.index.tz_localize(None)
+        return d if len(d) > 60 else None
+    except Exception:
+        return None
+
+
+def ref_close(ticker, tf):
+    d = load_ref(ticker)
+    return None if d is None else tf_df(d, tf, None).Close
+
+
+# "Fundamentals & events" data. Only fetched (per stock, cached 6h) when one of those items is added to the chart being viewed.
+# A failed fetch raises, so it is not cached; draw() catches it and shows a note.
+@st.cache_data(ttl=21600, show_spinner="Fetching earnings, dividends and splits from Yahoo...")
+def fund_events(sym):
+    return fm.get_events(sym)
+
+
+@st.cache_data(ttl=21600, show_spinner="Fetching quarterly results from Yahoo...")
+def fund_stmt(sym):
+    return fm.get_stmt(sym)
+
+
+@st.cache_data(ttl=21600, show_spinner="Fetching key stats from Yahoo...")
+def fund_info(sym):
+    return fm.get_info(sym)
+
+
+def scan(syms, sector, px, tf, c):
+    rows, bar = [], st.progress(0.0, "Scanning...")
+    for j, s in enumerate(syms):
+        bar.progress((j + 1) / len(syms))
+        d = px.get(s)
+        if d is None or (d.Close * d.Volume).tail(20).mean() / 1e7 < c["liq"]:
+            continue
+        df = tf_df(d, tf)
+        n, k = len(df), (min(c["k"], 3) if tf == "Monthly" else c["k"])
+        ps = []
+        if "Candlestick" in c["types"]:
+            ps += candles(df, c["rec"], c["ctx"], c["vol"])
+        if "Chart pattern" in c["types"]:
+            ps += [p for p in chart_patterns(df, k) if n - 1 - p["e"] <= c["rec"] + k + 3]
+        for p in ps:
+            if p["n"] in c["pats"] and BL[p["b"]] in c["bias"] and p["cf"] >= c["cf"]:
+                ago = n - 1 - p["e"]
+                rows.append(dict(Symbol=s, Sector=sector.get(s, ""), Price=round(float(df.Close.iloc[-1]), 1), Pattern=p["n"],
+                                 Type="Candle" if p["kind"] == "candle" else "Chart", Bias=BL[p["b"]], Confidence=p["cf"],
+                                 Seen="forming" if p["kind"] == "chart" and p["s"] != p["e"] else ("latest bar" if ago == 0 else f"{ago} bars ago"),
+                                 Expect=expect(p), _p=p))
+    bar.empty()
+    return sorted(rows, key=lambda r: -r["Confidence"])
+
+
+# Runs in the browser after the chart loads and on every pan/zoom: refits each panel's y-axis to the candles/values currently in view
+# (Plotly itself keeps the y-range of the whole history, which would flatten the recent candles). Panels with a fixed range (RSI, Stoch) are skipped.
+_FIT_JS = '''
+var gd = document.getElementById('{plot_id}'), FIXED = __FIXED__, busy = false;
+function fit() {
+  var fl = gd._fullLayout, xa = fl.xaxis, lo = xa.r2l(xa.range[0]), hi = xa.r2l(xa.range[1]), ext = {}, upd = {};
+  gd._fullData.forEach(function (t) {
+    if (t.visible !== true || !t.x) return;
+    var id = t.yaxis || 'y', cols = t.type === 'candlestick' ? [t.high, t.low] : [t.y];
+    var e = ext[id] = ext[id] || {mn: Infinity, mx: -Infinity, bar: false};
+    if (t.type === 'bar') e.bar = true;
+    for (var i = 0; i < t.x.length; i++) {
+      var xv = xa.d2l(t.x[i]);
+      if (xv < lo || xv > hi) continue;
+      for (var c = 0; c < cols.length; c++) {
+        var v = cols[c] ? cols[c][i] : null;
+        if (v === null || v === undefined || !isFinite(v)) continue;
+        if (v < e.mn) e.mn = v;
+        if (v > e.mx) e.mx = v;
+      }
+    }
+  });
+  Object.keys(fl).filter(function (k) { return /^yaxis\\d*$/.test(k); }).forEach(function (k) {
+    var id = fl[k]._id, e = ext[id];
+    if (FIXED.indexOf(id) >= 0 || !e || e.mn > e.mx) return;
+    var a = e.mn, b = e.mx, tol = Math.max(0.15 * Math.abs((a + b) / 2), 0.5 * (b - a));
+    (fl.shapes || []).forEach(function (s) {  // keep nearby levels (targets, support/resistance, fib) in view
+      if (s.yref !== id) return;
+      [s.y0, s.y1].forEach(function (y) {
+        if (typeof y === 'number' && y >= e.mn - tol && y <= e.mx + tol) { a = Math.min(a, y); b = Math.max(b, y); }
+      });
+    });
+    var pad = (b - a) * 0.05 || Math.abs(b) * 0.05 || 1;
+    upd[k + '.range'] = [(e.bar && a >= 0) ? 0 : a - pad, b + pad];
+  });
+  if (Object.keys(upd).length) {
+    busy = true;
+    Plotly.relayout(gd, upd).then(function () { busy = false; }, function () { busy = false; });
+  }
+}
+gd.on('plotly_relayout', function (ev) {
+  if (!busy && Object.keys(ev).some(function (k) { return /^xaxis\\d*\\.(range|autorange)/.test(k); })) fit();
+});
+fit();
+'''
+
+
+def _show(fig, height, fixed):
+    """Render the chart in the browser (not st.plotly_chart) so the y-axes can refit while the user pans."""
+    html = fig.to_html(full_html=False, include_plotlyjs="cdn", default_height=height, default_width="100%",
+                       config=dict(displaylogo=False, scrollZoom=True), post_script=_FIT_JS.replace("__FIXED__", json.dumps(fixed)))
+    components.html(html, height=height + 20)
+
+
+def _axis_name(fig, row, text):
+    """Name of a panel, written vertically on its left edge. The y-axis values sit on the right (see draw), so name and values never collide."""
+    fig.add_annotation(text=text, xref="paper", yref="y domain" if row == 1 else f"y{row} domain", x=0, y=.5, xanchor="right", yanchor="middle",
+                       textangle=-90, showarrow=False, xshift=-10, font=dict(size=13))
+
+
+def _at(sdf, df, i, scan_tf, tf, edge=0):
+    """Where bar i of the scan timeframe (sdf) sits on the timeframe being viewed (df). Pattern numbers (s, e, ln) count bars of the scan timeframe.
+    Same timeframe: the bar itself. Coarser view: the bar that holds it. Finer view: the scan bar's own date, or with edge=-1 / +1 the first / last
+    day it covers, so a highlighted span covers the whole bar."""
+    d = sdf.index[i]
+    if scan_tf == tf:
+        return d
+    if RANK[tf] > RANK[scan_tf]:
+        return df.index[min(df.index.searchsorted(d), len(df) - 1)]
+    if edge < 0:
+        return d - pd.Timedelta(days=4) if scan_tf == "Weekly" else d.replace(day=1)
+    return min(d, df.index[-1]) + (pd.Timedelta(hours=12) if edge > 0 and tf == "Daily" else pd.Timedelta(0))
+
+
+def _plot_indicators(fig, v, specs, notes, tf):
+    """Add the user-selected indicators to the chart: overlays on the price panel, the rest in their own sub-panels."""
+    row, fixed = 1, []
+    for name, sp in specs:
+        if not sp["on_price"]:
+            row += 1
+        r = 1 if sp["on_price"] else row
+        if sp.get("draw"):  # EPS / Quarterly results panels draw themselves (fundamentals.py)
+            sp["draw"](fig, r)
+        for nm, s, colr, w, dash in sp["lines"]:
+            s = s.reindex(v.index)
+            if s.notna().sum() == 0:
+                notes.append(f"{nm}: not enough history on the {tf} timeframe")
+                continue
+            fig.add_scatter(x=v.index, y=s, mode="lines", name=nm, line=dict(color=colr, width=w, dash=dash), row=r, col=1)
+        for nm, o_, h_, l_, c_ in sp.get("candles", []):  # HARSI
+            fig.add_trace(go.Candlestick(x=v.index, open=o_.reindex(v.index), high=h_.reindex(v.index), low=l_.reindex(v.index), close=c_.reindex(v.index),
+                                         name=nm, showlegend=False, increasing=dict(line=dict(color=TV_UP), fillcolor=TV_UP),
+                                         decreasing=dict(line=dict(color=TV_DN), fillcolor=TV_DN)), row=r, col=1)
+        for nm, s, colr in sp["bars"]:
+            fig.add_bar(x=v.index, y=s.reindex(v.index), name=nm, showlegend=False,
+                        marker_color=colr.reindex(v.index).tolist() if isinstance(colr, pd.Series) else colr, row=r, col=1)
+        for y, colr, lab in sp["hl"]:
+            # annotation_* args create an annotation even when the text is None (the browser then shows Plotly's "new text"), so only pass them for labelled lines
+            fig.add_hline(y=y, line_dash="dot", line_width=1, line_color=colr, row=r, col=1,
+                          **(dict(annotation_text=lab, annotation_position="top left") if lab else {}))
+        for y0, y1, colr, lab in sp["bands"]:
+            fig.add_hrect(y0=y0, y1=y1, fillcolor=colr, opacity=.15, line_width=0, annotation_text=lab, annotation_position="top left", row=r, col=1)
+        if not sp["on_price"]:
+            _axis_name(fig, r, sp["title"])
+            if sp["yr"]:
+                fig.update_yaxes(range=sp["yr"], row=r, col=1)
+                fixed.append("y" if r == 1 else f"y{r}")
+    return fixed
+
+
+def draw(sym, tf, p, px, inds=(), scan_tf=None, cfgs=None):
+    """tf is the timeframe being viewed; scan_tf the one the scan ran on (the pattern's bar numbers refer to it); cfgs holds each indicator's settings."""
+    scan_tf, cfgs = scan_tf or tf, cfgs or {}
+    df = tf_df(px[sym], tf)
+    sdf = df if scan_tf == tf else tf_df(px[sym], scan_tf)
+    n = len(df)
+    span = int((df.index >= _at(sdf, df, p["s"], scan_tf, tf, -1)).sum())  # bars from the pattern's start to now (n - p["s"] on the scan timeframe)
+    v = df.iloc[n - min(n, max(60, span + 25), 160):]
+    specs, notes = [], []
+    full = tf_df(px[sym], tf, None)  # the whole downloaded history is drawn, so panning back shows older candles (v is just the opening view)
+    got = {}
+
+    def src(kind):  # one Yahoo source for this stock, fetched the first time something on the chart needs it; a failure is noted once
+        if kind not in got:
+            try:
+                got[kind] = {"events": fund_events, "stmt": fund_stmt, "info": fund_info}[kind](sym)
+            except Exception as ex:
+                got[kind] = None
+                notes.append(f"Yahoo {kind} data for {sym}.NS could not be fetched: {ex}")
+        return got[kind]
+
+    if inds:  # computed here, on demand, for the chart being viewed only, over the whole history so they extend as far back as the candles
+        for nm in inds:
+            if nm == EVENTS or nm in CARD:  # the E / D / S badges and the key-stats card are added below
+                continue
+            sp = fm.panel(nm, src, full.index, tf) if nm in FUND else indicator(full, nm, ref_close(REF[nm], tf) if nm in REF else None, v.index[0], cfgs.get(nm))
+            if sp["msg"]:
+                notes.append(f"{label(nm, cfgs.get(nm))}: {sp['msg']}")
+            else:
+                specs.append((nm, sp))
+    nsub = sum(not sp["on_price"] for _, sp in specs)
+    fig = make_subplots(rows=1 + nsub, cols=1, shared_xaxes=True, vertical_spacing=.05, row_heights=[1.0] + [.3] * nsub)
+    fig.add_trace(go.Candlestick(x=full.index, open=full.Open, high=full.High, low=full.Low, close=full.Close, name=sym,
+                                 increasing=dict(line=dict(color=TV_UP), fillcolor=TV_UP), decreasing=dict(line=dict(color=TV_DN), fillcolor=TV_DN)), row=1, col=1)
+    col = {"up": "#13805a", "dn": "#c43d2f", "ne": "#3446c9"}[p["b"]]
+    if p["kind"] == "candle":
+        fig.add_vrect(x0=_at(sdf, df, p["s"], scan_tf, tf, -1), x1=_at(sdf, df, p["e"], scan_tf, tf, 1), fillcolor=col, opacity=.2, line_width=1,
+                      line_color=col, row=1, col=1)
+    else:
+        for i1, p1, i2, p2, sty in p["ln"]:
+            fig.add_scatter(x=[_at(sdf, df, i1, scan_tf, tf), _at(sdf, df, i2, scan_tf, tf)], y=[p1, p2], mode="lines", showlegend=False,
+                            line=dict(color="#3446c9", width=1 if sty == 2 else 2, dash="dash" if sty == 1 else "solid"), row=1, col=1)
+        if p["tg"]:
+            fig.add_hline(y=p["tg"], line_dash="dot", line_color=col, annotation_text=f"Target {p['tg']:.0f}", row=1, col=1)
+    fixed = _plot_indicators(fig, full, specs, notes, tf)
+    letters = "".join(c_ for c_, (nm_, _) in fm.EV.items() if nm_ in settings(EVENTS, cfgs.get(EVENTS))["show"])  # badge types the user left on
+    if EVENTS in inds and letters and src("events") is not None:  # E / D / S badges along the bottom of the price panel, on a hidden 0-1 y-axis overlaid on it
+        badges = fm.event_traces(full.index, got["events"], letters)
+        if badges:
+            ax = 2 + nsub  # next free y-axis after the price panel and the sub-panels
+            fig.update_layout(**{f"yaxis{ax}": dict(overlaying="y", anchor="x", domain=list(fig.layout.yaxis.domain), range=[0, 1], visible=False, fixedrange=True)})
+            for t in badges:
+                fig.add_trace(t.update(xaxis="x", yaxis=f"y{ax}"))
+            fixed.append(f"y{ax}")  # the y-refit script must leave it alone
+        else:
+            notes.append(f"{EVENTS}: no earnings, dividends or splits inside this chart's history")
+    card = fm.stats_rows(src("info"), src("events"), float(px[sym].Close.iloc[-1])) if "Key stats" in inds else None
+    fig.update_layout(height=560 + 170 * nsub, xaxis_rangeslider_visible=False, margin=dict(t=20, b=50, l=45, r=10))
+    _axis_name(fig, 1, f"{sym} · {tf} · {p['n']} ({p['cf']}%" + (f", found on {scan_tf}" if scan_tf != tf else "") + ")")
+    fig.update_yaxes(side="right", automargin=True)  # prices / values on the right
+    fig.update_xaxes(automargin=True)  # keep the date labels under the last panel from being cut off
+    fig.update_xaxes(rangeslider_visible=False)  # candlestick traces in sub-panels (HARSI) switch a range slider on for that panel's x-axis; the layout flag above only covers the first
+    if specs:
+        fig.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1), hovermode="x unified")
+        fig.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor", spikethickness=1, spikedash="dot")  # crosshair to line panels up
+        for t in fig.data:
+            if not t.name:  # unnamed pattern-overlay lines would otherwise appear as "trace N" in the shared hover box
+                t.hoverinfo = "skip"
+    if tf == "Daily":
+        fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
+    fig.update_xaxes(showticklabels=True, row=1, col=1)  # keep dates on the main chart even when panels sit below it
+    pad = (v.index[-1] - v.index[0]) / len(v)
+    fig.update_xaxes(range=[v.index[0] - pad, v.index[-1] + 3 * pad])  # open on the recent window; older candles are one pan away
+    fig.update_yaxes(fixedrange=True)  # drag pans through time only; y refits to what is in view (see _FIT_JS)
+    fig.update_layout(dragmode="pan")
+    if notes:
+        st.warning("\n\n".join(notes))
+    if scan_tf != tf:
+        st.caption(f"The pattern was found on the {scan_tf} chart; it is drawn here at the dates of its {scan_tf} bars, so lines and levels are approximate on {tf}.")
+    _show(fig, 560 + 170 * nsub, fixed)
+    if card:
+        _stats_card(sym, card)
+
+
+def _stats_card(sym, rows):
+    """Key stats under the chart: the cheatsheet's fundamentals and calendar, four to a row."""
+    with st.container(border=True):
+        st.caption(f"Key stats · {sym} · Yahoo Finance, can lag or have gaps for NSE stocks. Dates for upcoming results can be provisional.")
+        for i in range(0, len(rows), 4):
+            for c, (label, value) in zip(st.columns(4), rows[i:i + 4]):
+                c.metric(label, value)
+
+
+def _add_ind(name):
+    inds = st.session_state.setdefault("inds", [])
+    if name not in inds:
+        inds.append(name)
+
+
+def _rm_ind(name=None):
+    st.session_state["inds"] = [x for x in st.session_state.get("inds", []) if name and x != name]
+    for k_ in [k_ for k_ in st.session_state if k_.startswith(f"cfg_{name}_" if name else "cfg_")]:  # an indicator that is removed goes back to its defaults
+        del st.session_state[k_]
+    cfg = st.session_state.get("ind_cfg", {})
+    cfg.pop(name, None) if name else cfg.clear()
+
+
+def _reset_cfg(name):
+    for k_, sp in PARAMS[name].items():
+        st.session_state[f"cfg_{name}_{k_}"] = sp["d"]
+
+
+def _cfg_widget(name, key, sp):
+    """One setting of one indicator. The widget's value is copied into session_state["ind_cfg"], which outlives the widget (Streamlit drops a
+    widget's state when it is not drawn, e.g. while no row is selected)."""
+    wk = f"cfg_{name}_{key}"
+    store = st.session_state.setdefault("ind_cfg", {}).setdefault(name, {})
+    st.session_state.setdefault(wk, store.get(key, sp["d"]))
+    t, lab = sp["t"], sp["label"]
+    if t == "int":
+        v = st.number_input(lab, sp["lo"], sp["hi"], step=1, key=wk)
+    elif t == "float":
+        v = st.number_input(lab, float(sp["lo"]), float(sp["hi"]), step=float(sp["step"]), format="%.1f", key=wk)
+    elif t == "sel":
+        v = st.selectbox(lab, sp["opts"], key=wk)
+    elif t == "multi":
+        v = st.multiselect(lab, sp["opts"], key=wk)
+    else:
+        v = st.color_picker(lab, key=wk)
+    store[key] = v
+
+
+def _mv_ind(name, d):
+    """Swap an indicator panel with the next panel up (d=-1) or down (d=1); overlays keep their place."""
+    inds = st.session_state.get("inds", [])
+    panels = [x for x in inds if x not in NO_PANEL]
+    j = panels.index(name) + d
+    if 0 <= j < len(panels):
+        a, b = inds.index(name), inds.index(panels[j])
+        inds[a], inds[b] = inds[b], inds[a]
+
+
+def indicator_controls():
+    """Pick an indicator and add it to the chart. Nothing is calculated until one is added."""
+    inds = st.session_state.setdefault("inds", [])
+    with st.container(border=True):
+        c1, c2, c3 = st.columns([1, 2, 1])
+        cat = c1.selectbox("Indicator type", list(INDICATORS))
+        pick = c2.selectbox("Indicator", INDICATORS[cat])
+        c3.write("")
+        c3.button("Add to chart", type="primary", on_click=_add_ind, args=(pick,), use_container_width=True)
+        if inds:
+            panels = [x for x in inds if x not in NO_PANEL]
+            st.caption("On chart · ⚙ changes an indicator's settings · use ▲ ▼ to move a panel up or down so it sits right under the price chart")
+            for nm in [x for x in inds if x in NO_PANEL] + panels:
+                n1, n2, n3, n4, n5 = st.columns([6, 1, 1, 1, 1])
+                if nm in PARAMS:  # drawn before the name so the name already shows the new settings
+                    with n5.popover("⚙", help="Settings", use_container_width=True):
+                        st.caption(f"{nm} · applies to the chart straight away")
+                        for key, sp in PARAMS[nm].items():
+                            _cfg_widget(nm, key, sp)
+                        st.button("Reset to defaults", key=f"rst_{nm}", on_click=_reset_cfg, args=(nm,))
+                lab = label(nm, st.session_state.get("ind_cfg", {}).get(nm))
+                n1.write(lab if nm in panels else f"{lab} ({'card under chart' if nm in CARD else 'on price chart'})")
+                if nm in panels:
+                    i = panels.index(nm)
+                    n2.button("▲", key=f"up_{nm}", on_click=_mv_ind, args=(nm, -1), disabled=i == 0, use_container_width=True)
+                    n3.button("▼", key=f"dn_{nm}", on_click=_mv_ind, args=(nm, 1), disabled=i == len(panels) - 1, use_container_width=True)
+                n4.button("✕", key=f"rm_{nm}", on_click=_rm_ind, args=(nm,), use_container_width=True)
+            st.button("Clear all", on_click=_rm_ind)
+
+
+# ---------------- sidebar ----------------
+sb = st.sidebar
+sb.header("Scan settings")
+uni = sb.selectbox("Universe", [*LISTS, "Custom list"])
+sector, syms = {}, []
+if uni == "Custom list":
+    txt = sb.text_area("NSE symbols, comma separated", "RELIANCE, TCS, INFY, HDFCBANK")
+    syms = [x.strip().upper() for x in txt.replace("\n", ",").split(",") if x.strip()]
+else:
+    u = load_universe(uni)
+    if u is None:
+        st.error("Could not download the NSE constituents list. Use Custom list, or save the CSV as data/%s.csv." % LISTS[uni])
+        st.stop()
+    secs = sb.multiselect("Sector (optional)", sorted(u["Industry"].unique()))
+    if secs:
+        u = u[u["Industry"].isin(secs)]
+    syms, sector = list(u["Symbol"]), dict(zip(u["Symbol"], u["Industry"]))
+tf = sb.radio("Scan timeframe", TFS, horizontal=True)
+rec = sb.select_slider("Completed in the last N candles", [1, 3, 5, 10], 3)
+k = {"High (more patterns)": 3, "Medium": 5, "Low (cleaner)": 8}[sb.selectbox("Sensitivity", ["High (more patterns)", "Medium", "Low (cleaner)"], 1)]
+cf = sb.slider("Min confidence", 50, 90, 60)
+ctx = sb.checkbox("Require trend context", True)
+vol = sb.checkbox("Volume confirmation (1.2x 20-bar average)")
+liq = sb.number_input("Min traded value (Rs Cr/day)", 0.0, value=0.0)
+bias = sb.multiselect("Bias", list(BL.values()), list(BL.values()))
+types = sb.multiselect("Pattern type", ["Candlestick", "Chart pattern"], ["Candlestick", "Chart pattern"])
+pats = sb.multiselect("Patterns", ALL_NAMES, ALL_NAMES)
+go_ = sb.button("Run scan", type="primary", use_container_width=True)
+if sb.button("Refresh price data", use_container_width=True):
+    load_prices.clear()
+    for f in DATA.glob("px_*.pkl"):
+        f.unlink()
+
+# ---------------- main ----------------
+st.title("Nifty Pattern Scanner")
+if go_:
+    px = load_prices(tuple(syms))
+    st.session_state.update(rows=scan(syms, sector, px, tf, dict(k=k, rec=rec, cf=cf, ctx=ctx, vol=vol, liq=liq, bias=bias, types=types, pats=set(pats))),
+                            tf=tf, px=px)
+    st.session_state.pop("sel", None)  # a new scan puts the chart back on the scan timeframe
+rows = st.session_state.get("rows")
+if rows is None:
+    st.info("Pick your settings in the sidebar and press Run scan.")
+    st.stop()
+px = st.session_state["px"]
+st.caption(f"{len(rows)} signals from {len(px)} stocks · {st.session_state['tf']} · select a row to see the chart")
+if not rows:
+    st.warning("No patterns match. Try a longer window, lower confidence, or higher sensitivity.")
+    st.stop()
+view = pd.DataFrame([{k_: v_ for k_, v_ in r.items() if k_ != "_p"} for r in rows])
+ev = st.dataframe(view, hide_index=True, use_container_width=True, on_select="rerun", selection_mode="single-row",
+                  column_config={"Confidence": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d%%")})
+if ev.selection.rows:
+    r = rows[ev.selection.rows[0]]
+    scan_tf = st.session_state["tf"]
+    sel = (ev.selection.rows[0], r["Symbol"], r["Pattern"], scan_tf)
+    if st.session_state.get("sel") != sel:  # a different signal opens on the timeframe it was found on
+        st.session_state["sel"], st.session_state["view_tf"] = sel, scan_tf
+    st.radio("Chart timeframe", TFS, key="view_tf", horizontal=True, format_func=lambda t: f"{t} (scanned)" if t == scan_tf else t,
+             help="Switch the chart between Daily, Weekly and Monthly. Nothing is rescanned; the signal list stays as it is.")
+    indicator_controls()
+    draw(r["Symbol"], st.session_state["view_tf"], r["_p"], px, st.session_state.get("inds", []), scan_tf, st.session_state.get("ind_cfg", {}))
+    st.write(f"**{r['Bias']}** · {r['Expect']}. Signals are for review, not predictions.")
