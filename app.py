@@ -183,11 +183,195 @@ gd.on('plotly_relayout', function (ev) {
 fit();
 '''
 
+# TradingView-style hover, also run in the browser (Plotly's own hover is switched off in draw):
+#  - a dotted crosshair follows the cursor: the vertical line snaps to the bar and runs down through every panel, the horizontal line carries the
+#    exact value at the cursor on the right-hand axis, and the bar's date sits under the last panel
+#  - each panel shows its indicators' values for that bar in its top-left corner
+#  - the candle's own OHLC box (and an E / D / S badge's details) appears only while the cursor is on it
+# All text is set with textContent, never as HTML.
+_HOVER_JS = r'''
+(function () {
+var gd = document.getElementById('{plot_id}'), TF = '__TF__', mouse = null, queued = false, cache = {};
+gd.style.position = 'relative';
+var css = document.createElement('style');
+css.textContent = '.js-plotly-plot .plotly .nsewdrag { cursor: crosshair !important; }';
+document.head.appendChild(css);
 
-def _show(fig, height, fixed):
+function box(id, style) {
+  var d = document.createElement('div');
+  d.setAttribute('data-xh', id);
+  d.style.cssText = 'position:absolute;display:none;pointer-events:none;z-index:900;box-sizing:border-box;' +
+    'font:11px/1.45 "Open Sans",verdana,arial,sans-serif;' + style;
+  gd.appendChild(d);
+  return d;
+}
+var TAG = 'background:#131722;color:#fff;padding:1px 5px;border-radius:2px;white-space:nowrap;';
+var vline = box('vline', 'width:0;border-left:1px dashed #5d606b;'), hline = box('hline', 'height:0;border-top:1px dashed #5d606b;');
+var ptag = box('price', TAG), dtag = box('date', TAG);
+var tip = box('tip', 'background:#fff;color:#131722;border:1px solid #c9ccd3;border-radius:4px;padding:5px 8px;white-space:pre;' +
+  'box-shadow:0 2px 8px rgba(0,0,0,.18);z-index:950;');
+var legends = {};
+
+function hide() {
+  [vline, hline, ptag, dtag, tip].concat(Object.keys(legends).map(function (k) { return legends[k]; })).forEach(function (d) { d.style.display = 'none'; });
+}
+function put(d, left, top) { d.style.display = 'block'; d.style.left = left + 'px'; d.style.top = top + 'px'; }
+function num(v) { return v !== null && v !== undefined && v !== '' && isFinite(v); }
+function fmt(v) {
+  var a = Math.abs(v);
+  if (a >= 1e9) return (v / 1e9).toFixed(2) + 'B';
+  if (a >= 1e6) return (v / 1e6).toFixed(2) + 'M';
+  var dp = a > 0 && a < 1 ? 3 : 2;
+  return Number(v).toLocaleString('en-IN', {minimumFractionDigits: dp, maximumFractionDigits: dp});
+}
+function day(x) {  // x is the bar's ISO date; read as plain text so the viewer's time zone cannot move it to another day
+  var s = String(x), d = new Date(Date.UTC(+s.slice(0, 4), +s.slice(5, 7) - 1, +s.slice(8, 10)));
+  var m = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getUTCMonth()];
+  if (TF === 'Monthly') return m + ' ' + d.getUTCFullYear();
+  return ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][d.getUTCDay()] + ' ' + d.getUTCDate() + ' ' + m + ' ' + d.getUTCFullYear();
+}
+function times(i, xa) {  // a trace's x values as axis numbers, plus a lookup from number to position (worked out once; the data never changes)
+  if (!cache[i]) {
+    var t = gd._fullData[i], at = [], by = new Map();
+    for (var j = 0; j < t.x.length; j++) { var v = xa.d2l(t.x[j]); at.push(v); by.set(v, j); }
+    cache[i] = {at: at, by: by};
+  }
+  return cache[i];
+}
+function solid(c) { return String(c || '#131722').replace(/^rgba\(([^,]+),([^,]+),([^,]+),[^)]+\)$/, 'rgb($1,$2,$3)'); }
+
+function reading(t, i, xa, when) {  // [text, colour] for one indicator trace at the bar `when`, or null
+  var tm = times(i, xa), k = tm.by.get(when), raw = gd.data[i];
+  if (raw.hovertext) {  // EPS / quarterly results: reported a few times a year, so between reports show the latest one up to this bar
+    var old = k === undefined;
+    if (old) for (var n = 0; n < tm.at.length && tm.at[n] <= when; n++) k = n;
+    if (k === undefined) return null;
+    var c = t.marker && t.marker.color;
+    return [String(t.hovertext[k]).replace(/<br>/g, ' · ') + (old ? ' (latest, from the ' + day(t.x[k]) + ' bar)' : ''), solid(Array.isArray(c) ? c[k] : c)];
+  }
+  if (k === undefined) return null;
+  if (t.type === 'candlestick') {  // HARSI
+    if (!num(t.close[k])) return null;
+    var side = +t.close[k] >= +t.open[k] ? t.increasing : t.decreasing;
+    return [raw.name + '  O ' + fmt(t.open[k]) + '  H ' + fmt(t.high[k]) + '  L ' + fmt(t.low[k]) + '  C ' + fmt(t.close[k]), side.line.color];
+  }
+  if (!t.y || !num(t.y[k])) return null;
+  var colr = t.type === 'bar' ? t.marker.color : t.line.color;
+  return [raw.name + '  ' + fmt(t.y[k]), solid(Array.isArray(colr) ? colr[k] : colr)];
+}
+
+function render() {
+  queued = false;
+  hide();
+  var fl = gd._fullLayout;
+  if (!mouse || !fl || !fl.xaxis) return;
+  var xa = fl.xaxis, mx = mouse[0], my = mouse[1], left = xa._offset, right = left + xa._length;
+  var axes = Object.keys(fl).filter(function (k) { return /^yaxis\d*$/.test(k); }).map(function (k) { return fl[k]; });
+  var panes = axes.filter(function (a) { return !a.overlaying; });  // the E / D / S badge axis lies on top of the price panel
+  var top = Math.min.apply(null, panes.map(function (a) { return a._offset; }));
+  var bottom = Math.max.apply(null, panes.map(function (a) { return a._offset + a._length; }));
+  if (mx < left || mx > right || my < top || my > bottom) return;
+  var X = function (v) { return left + xa.l2p(v); };
+
+  // the bar nearest the cursor, among the candles in view
+  var main = gd._fullData[0], at = times(0, xa).at, r0 = xa.r2l(xa.range[0]), r1 = xa.r2l(xa.range[1]);
+  var j = null, best = Infinity, seen = [];
+  for (var n = 0; n < at.length; n++) {
+    if (at[n] < r0 || at[n] > r1) continue;
+    var px = X(at[n]);
+    seen.push(px);
+    if (Math.abs(px - mx) < best) { best = Math.abs(px - mx); j = n; }
+  }
+  var gaps = seen.slice(1).map(function (v, n) { return v - seen[n]; }).sort(function (a, b) { return a - b; });
+  var step = gaps.length ? gaps[Math.floor(gaps.length / 2)] : 10;
+  if (best > step) j = null;  // empty space before the first or after the last candle: the crosshair follows the cursor, with no bar values
+  var vx = j === null ? mx : X(at[j]);
+
+  put(vline, Math.round(vx), top);
+  vline.style.height = (bottom - top) + 'px';
+  var pane = panes.filter(function (a) { return my >= a._offset && my <= a._offset + a._length; })[0];
+  if (pane) {  // not in the space between two panels
+    put(hline, left, Math.round(my));
+    hline.style.width = (right - left) + 'px';
+    ptag.textContent = fmt(pane.p2l(my - pane._offset));
+    put(ptag, right + 1, my - 9);
+  }
+  if (j === null) return;
+  dtag.textContent = day(main.x[j]);
+  put(dtag, 0, bottom + 3);
+  dtag.style.left = Math.max(0, Math.min(vx - dtag.offsetWidth / 2, gd.clientWidth - dtag.offsetWidth)) + 'px';
+
+  // indicator values for this bar, in each panel's top-left corner
+  panes.forEach(function (a) {
+    var items = [];
+    gd._fullData.forEach(function (t, i) {
+      var raw = gd.data[i];  // unnamed traces are pattern lines; EPS-estimate markers are already part of the EPS text
+      if (i === 0 || t.visible !== true || !raw.name || raw.hoverinfo === 'skip' || !t.x || (t.yaxis || 'y') !== a._id) return;
+      var v = reading(t, i, xa, at[j]);
+      if (v) items.push(v);
+    });
+    if (!items.length) return;
+    var d = legends[a._id] || (legends[a._id] = box('legend-' + a._id, 'background:rgba(255,255,255,.88);padding:2px 6px;border-radius:3px;'));
+    d.textContent = '';
+    items.forEach(function (it) {
+      var s = document.createElement('span');
+      s.textContent = it[0];
+      s.style.cssText = 'color:' + it[1] + ';margin-right:12px;display:inline-block;white-space:pre-wrap;';
+      d.appendChild(s);
+    });
+    put(d, left + 4, a._offset + 2);
+    d.style.maxWidth = (right - left - 8) + 'px';
+  });
+
+  // details box: only while the cursor is on an E / D / S badge or on the candle itself
+  var text = null;
+  gd._fullData.forEach(function (t) {
+    var a = axes.filter(function (q) { return q._id === t.yaxis && q.overlaying; })[0];
+    if (!a || t.visible !== true || !t.hovertext) return;
+    for (var n = 0; n < t.x.length; n++)
+      if (Math.hypot(X(xa.d2l(t.x[n])) - mx, a._offset + a.l2p(t.y[n]) - my) <= 9) text = String(t.hovertext[n]).replace(/<br>/g, '\n');
+  });
+  var price = panes.filter(function (a) { return a._id === 'y'; })[0];
+  if (!text && pane === price && Math.abs(mx - vx) <= Math.max(step * 0.35, 3)) {
+    var hi = price._offset + price.l2p(+main.high[j]), lo = price._offset + price.l2p(+main.low[j]);
+    if (my >= hi - 3 && my <= lo + 3) {
+      text = day(main.x[j]) + '\nOpen   ' + fmt(main.open[j]) + '\nHigh   ' + fmt(main.high[j]) + '\nLow    ' + fmt(main.low[j]) +
+        '\nClose  ' + fmt(main.close[j]);
+      if (j > 0) {
+        var ch = main.close[j] - main.close[j - 1];
+        text += '\nChange ' + (ch >= 0 ? '+' : '') + fmt(ch) + ' (' + (ch >= 0 ? '+' : '') + (ch / main.close[j - 1] * 100).toFixed(2) + '%)';
+      }
+    }
+  }
+  if (!text) return;
+  tip.textContent = text;
+  put(tip, 0, 0);
+  var w = tip.offsetWidth, h = tip.offsetHeight;
+  put(tip, mx + 16 + w <= right ? mx + 16 : mx - 16 - w, Math.max(top, Math.min(my + 14, bottom - h)));
+}
+function later() { if (!queued) { queued = true; requestAnimationFrame(render); } }
+function track(e) {
+  if (e.buttons || (e.target.closest && e.target.closest('.modebar'))) { mouse = null; hide(); return; }  // dragging to pan, or on the toolbar
+  var r = gd.getBoundingClientRect();
+  mouse = [e.clientX - r.left, e.clientY - r.top];
+  later();
+}
+gd.addEventListener('mousemove', track);
+gd.addEventListener('mouseup', track);
+gd.addEventListener('mousedown', hide);
+gd.addEventListener('mouseleave', function () { mouse = null; hide(); });
+gd.addEventListener('wheel', later, {passive: true});
+gd.on('plotly_afterplot', later);  // zoom or refit moved the candles under a still cursor
+gd.on('plotly_relayout', later);
+})();
+'''
+
+
+def _show(fig, height, fixed, tf):
     """Render the chart in the browser (not st.plotly_chart) so the y-axes can refit while the user pans."""
     html = fig.to_html(full_html=False, include_plotlyjs="cdn", default_height=height, default_width="100%",
-                       config=dict(displaylogo=False, scrollZoom=True), post_script=_FIT_JS.replace("__FIXED__", json.dumps(fixed)))
+                       config=dict(displaylogo=False, scrollZoom=True),
+                       post_script=[_FIT_JS.replace("__FIXED__", json.dumps(fixed)), _HOVER_JS.replace("__TF__", tf)])
     components.html(html, height=height + 20)
 
 
@@ -307,17 +491,14 @@ def draw(sym, tf, p, px, inds=(), scan_tf=None, cfgs=None):
         else:
             notes.append(f"{EVENTS}: no earnings, dividends or splits inside this chart's history")
     card = fm.stats_rows(src("info"), src("events"), float(px[sym].Close.iloc[-1])) if "Key stats" in inds else None
-    fig.update_layout(height=560 + 170 * nsub, xaxis_rangeslider_visible=False, margin=dict(t=20, b=50, l=45, r=10))
+    fig.update_layout(height=560 + 170 * nsub, xaxis_rangeslider_visible=False, margin=dict(t=20, b=50, l=45, r=70))  # r leaves room for the crosshair's price tag
     _axis_name(fig, 1, f"{sym} · {tf} · {p['n']} ({p['cf']}%" + (f", found on {scan_tf}" if scan_tf != tf else "") + ")")
     fig.update_yaxes(side="right", automargin=True)  # prices / values on the right
     fig.update_xaxes(automargin=True)  # keep the date labels under the last panel from being cut off
     fig.update_xaxes(rangeslider_visible=False)  # candlestick traces in sub-panels (HARSI) switch a range slider on for that panel's x-axis; the layout flag above only covers the first
     if specs:
-        fig.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1), hovermode="x unified")
-        fig.update_xaxes(showspikes=True, spikemode="across", spikesnap="cursor", spikethickness=1, spikedash="dot")  # crosshair to line panels up
-        for t in fig.data:
-            if not t.name:  # unnamed pattern-overlay lines would otherwise appear as "trace N" in the shared hover box
-                t.hoverinfo = "skip"
+        fig.update_layout(legend=dict(orientation="h", yanchor="bottom", y=1.0, xanchor="right", x=1))
+    fig.update_layout(hovermode=False)  # crosshair, values and the candle box are drawn by _HOVER_JS
     if tf == "Daily":
         fig.update_xaxes(rangebreaks=[dict(bounds=["sat", "mon"])])
     fig.update_xaxes(showticklabels=True, row=1, col=1)  # keep dates on the main chart even when panels sit below it
@@ -329,7 +510,7 @@ def draw(sym, tf, p, px, inds=(), scan_tf=None, cfgs=None):
         st.warning("\n\n".join(notes))
     if scan_tf != tf:
         st.caption(f"The pattern was found on the {scan_tf} chart; it is drawn here at the dates of its {scan_tf} bars, so lines and levels are approximate on {tf}.")
-    _show(fig, 560 + 170 * nsub, fixed)
+    _show(fig, 560 + 170 * nsub, fixed, tf)
     for _, sp in specs:
         if sp.get("summary"):
             _profile_card(sym, sp["summary"])
@@ -360,10 +541,18 @@ def _add_ind(name):
     inds = st.session_state.setdefault("inds", [])
     if name not in inds:
         inds.append(name)
+    st.session_state.setdefault("hidden", set()).discard(name)  # adding a hidden indicator again shows it
+
+
+def _toggle_ind(name):
+    """Hide an indicator from the chart, or show it again. It stays in the list with its place and settings."""
+    st.session_state.setdefault("hidden", set()).symmetric_difference_update({name})
 
 
 def _rm_ind(name=None):
     st.session_state["inds"] = [x for x in st.session_state.get("inds", []) if name and x != name]
+    hidden = st.session_state.get("hidden", set())
+    hidden.discard(name) if name else hidden.clear()
     for k_ in [k_ for k_ in st.session_state if k_.startswith(f"cfg_{name}_" if name else "cfg_")]:  # an indicator that is removed goes back to its defaults
         del st.session_state[k_]
     cfg = st.session_state.get("ind_cfg", {})
@@ -418,9 +607,11 @@ def indicator_controls():
         c3.button("Add to chart", type="primary", on_click=_add_ind, args=(pick,), use_container_width=True)
         if inds:
             panels = [x for x in inds if x not in NO_PANEL]
-            st.caption("On chart · ⚙ changes an indicator's settings · use ▲ ▼ to move a panel up or down so it sits right under the price chart")
+            st.caption("On chart · 👁 hides or shows an indicator without removing it · ⚙ changes its settings · "
+                       "use ▲ ▼ to move a panel up or down so it sits right under the price chart")
+            hidden = st.session_state.setdefault("hidden", set())
             for nm in [x for x in inds if x in NO_PANEL] + panels:
-                n1, n2, n3, n4, n5 = st.columns([6, 1, 1, 1, 1])
+                n1, n2, n3, n_eye, n4, n5 = st.columns([6, 1, 1, 1, 1, 1])
                 if nm in PARAMS:  # drawn before the name so the name already shows the new settings
                     with n5.popover("⚙", help="Settings", use_container_width=True):
                         st.caption(f"{nm} · applies to the chart straight away")
@@ -428,7 +619,10 @@ def indicator_controls():
                             _cfg_widget(nm, key, sp)
                         st.button("Reset to defaults", key=f"rst_{nm}", on_click=_reset_cfg, args=(nm,))
                 lab = label(nm, st.session_state.get("ind_cfg", {}).get(nm))
-                n1.write(lab if nm in panels else f"{lab} ({'card under chart' if nm in CARD else 'on price chart'})")
+                text = lab if nm in panels else f"{lab} ({'card under chart' if nm in CARD else 'on price chart'})"
+                n1.write(f":gray[{text} · hidden]" if nm in hidden else text)
+                n_eye.button("🙈" if nm in hidden else "👁", key=f"eye_{nm}", on_click=_toggle_ind, args=(nm,),
+                             help="Show on chart" if nm in hidden else "Hide from chart", use_container_width=True)
                 if nm in panels:
                     i = panels.index(nm)
                     n2.button("▲", key=f"up_{nm}", on_click=_mv_ind, args=(nm, -1), disabled=i == 0, use_container_width=True)
@@ -498,5 +692,6 @@ if ev.selection.rows:
     indicator_controls()    
     st.radio("Chart timeframe", TFS, key="view_tf", horizontal=True, format_func=lambda t: f"{t} (scanned)" if t == scan_tf else t,
              help="Switch the chart between Daily, Weekly and Monthly. Nothing is rescanned; the signal list stays as it is.")
-    draw(r["Symbol"], st.session_state["view_tf"], r["_p"], px, st.session_state.get("inds", []), scan_tf, st.session_state.get("ind_cfg", {}))
+    shown = [x for x in st.session_state.get("inds", []) if x not in st.session_state.get("hidden", set())]  # hidden ones are not drawn or fetched
+    draw(r["Symbol"], st.session_state["view_tf"], r["_p"], px, shown, scan_tf, st.session_state.get("ind_cfg", {}))
     st.write(f"**{r['Bias']}** · {r['Expect']}. Signals are for review, not predictions.")
