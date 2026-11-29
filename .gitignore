@@ -3,3 +3,4 @@ __pycache__/
 data/px_*.pkl
 .venv/
 .DS_Store
+.streamlit/secrets.toml

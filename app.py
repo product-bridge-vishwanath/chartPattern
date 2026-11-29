@@ -2,6 +2,7 @@
 """Nifty pattern scanner. Run with:  streamlit run app.py"""
 import hashlib
 import json
+import os
 import pickle
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
@@ -16,6 +17,7 @@ import streamlit.components.v1 as components
 import yfinance as yf
 
 import fundamentals as fm
+import news as nw
 from patterns import (ALL_NAMES, BL, CANDLE_NAMES, CARD, CHART_NAMES, EVENTS, FUND, INDICATORS, NO_PANEL, ON_PRICE, PARAMS, REF, TV_DN, TV_UP, VOL_PROFILE,
                       AN_MIN_SCORE, AN_STRONG, an_analyze, an_replay, an_summary, candles, chart_patterns, expect, indicator, label, settings, vp_spec)
 
@@ -129,6 +131,22 @@ def fund_stmt(sym):
 @st.cache_data(ttl=21600, show_spinner="Fetching key stats from Yahoo...")
 def fund_info(sym):
     return fm.get_info(sym)
+
+
+# "News sentiment": only runs when its button is pressed, for the selected stock. Cached 3h per stock; a failure raises, so it is not cached.
+# _key starts with an underscore so Streamlit leaves it out of the cache key.
+@st.cache_data(ttl=10800, show_spinner="Fetching headlines and rating them with Gemini...")
+def news_read(sym, name, _key):
+    return nw.get_news(sym, name, _key)
+
+
+def _gemini_key():
+    """st.secrets first, then the environment. Never written in the code."""
+    try:
+        k = st.secrets.get("GEMINI_API_KEY")
+    except Exception:  # no secrets.toml at all
+        k = None
+    return k or os.environ.get("GEMINI_API_KEY")
 
 
 def scan(syms, sector, px, tf, c):
@@ -854,8 +872,90 @@ def show_analysis(sym, res, px, sel):
                 st.markdown("\n".join(f"- {name}: **{value}**" for name, value in card))
             else:
                 st.write("Yahoo returned no fundamentals for this stock.")
+        _news_section(sym, res, sel)
         if st.toggle("Have these rules worked before? Run the history test", key="aa_hist", on_change=_keep_open, args=(sel,)):
             _history_test(sym, res["tf"], px, sel)
+
+
+def _md(t):
+    """Headline / reason text made safe for st.markdown (no broken links, no accidental LaTeX)."""
+    return str(t).replace("[", "(").replace("]", ")").replace("$", "\\$")
+
+
+def _news_line(it):
+    t = nw.tag(it["sent"])
+    col = {"Positive": "green", "Negative": "red", "Neutral": "gray"}[t]
+    head = f"[{_md(it['title'])}]({it['link']})" if it["link"].startswith("http") else _md(it["title"])
+    why = f" · {_md(it['reason'])}" if it["reason"] else ""
+    return (f"- :{col}[**{t}** {it['sent']:+.1f}] · {nw.EVENT_TEXT[it['event']]} · {head}  \n"
+            f"  :gray[{_md(it['source'])} · {it['date']:%d %b}{why}]")
+
+
+def _news_section(sym, res, sel):
+    """News sentiment (information only) and, under it, the optional adjusted score. Nothing is fetched until the button is pressed."""
+    if not st.toggle("News sentiment (AI reading of recent headlines, for your judgement)", key="aa_news", on_change=_keep_open, args=(sel,)):
+        return
+    name = st.session_state.get("names", {}).get(sym) or sym
+    store = st.session_state.setdefault("news_res", {})
+    st.caption(f"Reads the last {nw.DAYS} days of Google News headlines for {nw.clean_company(name) or sym}, up to {nw.MAX_ITEMS}, and has Gemini rate each one. "
+               f"Only this stock; nothing is fetched until you press the button. Not part of the Setup score.")
+    if st.button("Fetch and rate news", key="news_go", on_click=_keep_open, args=(sel,)):
+        key = _gemini_key()
+        try:
+            if not key:
+                raise nw.NewsError(nw.NO_KEY)
+            store[sym] = news_read(sym, name, key)
+        except nw.NewsError as ex:
+            st.warning(str(ex))
+        except Exception as ex:
+            st.warning(f"News could not be fetched: {str(ex)[:200]}")
+    got = store.get(sym)
+    if got and _now_ist() - got["asof"] > timedelta(hours=3):  # same life as the cache, so an old result is not shown as current
+        got = None
+    if not got:
+        return
+    s = got["summary"]
+    if s["flags"]:
+        st.error(f"**Serious negative news in the last {nw.DAYS} days, whatever the average says:**\n"
+                 + "\n".join(f"- {nw.flag_kind(it)}: {_md(it['title'])} ({it['date']:%d %b})" for it in s["flags"]))
+    col = {"Positive": "green", "Negative": "red", "Mixed": "orange", "Not enough news": "gray"}[s["label"]]
+    st.markdown(f"#### :{col}[{s['label']}] · {s['detail']}")
+    if not got["items"]:
+        st.write(f"No headlines found for {got['company']} in the last {nw.DAYS} days.")
+    shown = [it for it in got["items"] if it["rated"] and it["rel"]]
+    if shown:
+        st.markdown("\n".join(_news_line(it) for it in shown))
+    dropped = [it for it in got["items"] if not (it["rated"] and it["rel"])]
+    if dropped and st.toggle(f"Show the {len(dropped)} headline(s) left out (not about this company, or not rated)", key="aa_news_drop",
+                             on_change=_keep_open, args=(sel,)):
+        st.markdown("\n".join(f"- :gray[{_md(it['title'])} · {_md(it['source'])}, {it['date']:%d %b}]" for it in dropped))
+    st.caption(f"An AI reading of headlines only (the articles were not read), not advice and not a prediction. {got['model']} · rated {got['asof']:%d %b %H:%M} IST · "
+               f"newer headlines count more (half the weight every {nw.HALF_LIFE_DAYS:g} days) · repeated stories are counted once. "
+               f"Pressing the button again within 3 hours reuses this result.")
+
+    if st.toggle("Adjust the Setup score for news (unvalidated)", key="aa_news_adj", on_change=_keep_open, args=(sel,)):
+        if res["score"] is None:
+            st.info("This signal has no Setup score (the analysis stopped before scoring), so there is nothing to adjust.")
+            return
+        base, adj = res["score"], nw.adjustment(s)
+        new = max(0, min(100, base + adj))
+        c1, c2, c3 = st.columns(3)
+        c1.metric("Setup score (base)", f"{base:g} / 100", help="The score from the rules, unchanged. The history test above also runs on this score only.")
+        c2.metric("With news", f"{base:g} → {new:g}", delta=f"{adj:+d} from news" if adj else "no change", delta_color="normal" if adj else "off",
+                  help=f"Weighted news sentiment x {nw.MAX_ADJ} points, at most {nw.MAX_ADJ} up or down, and 0 when there is not enough news.")
+        c3.metric("Trade plan", "T" if res["plan"] else "NT", delta="unchanged by news", delta_color="off",
+                  help="News never overrides a rule: an NT stays NT, and the entry, stop and target are not changed.")
+        if s["label"] == "Not enough news":
+            st.caption("Not enough relevant news, so the adjustment is 0.")
+        else:
+            st.caption(f"News reading {s['avg']:+.2f} x {nw.MAX_ADJ} = {adj:+d} points.")
+        if not res["plan"]:
+            st.caption("NT stays NT: a rule ruled this trade out, and news cannot turn that around.")
+        elif new < AN_MIN_SCORE <= base:
+            st.warning(f"With news the score falls below the {AN_MIN_SCORE} the rules ask for. The trade plan above is not changed, "
+                       "but the news weakens the case.")
+        st.caption("Unvalidated: there is no archive of past headlines, so this was never back-tested. It is shown here only, "
+                   "not in the table, and the history test keeps using the base score.")
 
 
 def _history_test(sym, tf, px, sel):
@@ -914,7 +1014,7 @@ def _history_test(sym, tf, px, sel):
 sb = st.sidebar
 sb.header("Scan settings")
 uni = sb.selectbox("Universe", [*LISTS, "Custom list"], index=list(LISTS).index("Nifty 50"))
-sector, syms = {}, []
+sector, syms, names = {}, [], {}
 if uni == "Custom list":
     txt = sb.text_area("NSE symbols, comma separated", "RELIANCE, TCS, INFY, HDFCBANK")
     syms = [x.strip().upper() for x in txt.replace("\n", ",").split(",") if x.strip()]
@@ -923,6 +1023,8 @@ else:
     if u is None:
         st.error("Could not download the NSE constituents list. Use Custom list, or save the CSV as data/%s.csv." % LISTS[uni])
         st.stop()
+    if "Company Name" in u:
+        names = dict(zip(u["Symbol"], u["Company Name"]))  # for the news search; a custom list has no names, so the symbol is used
     secs = sb.multiselect("Sector (optional)", sorted(u["Industry"].unique()))
     if secs:
         u = u[u["Industry"].isin(secs)]
@@ -949,7 +1051,7 @@ if go_:
     px = load_prices(tuple(syms))
     st.session_state["px_time"] = _prices_time(tuple(syms))
     st.session_state.update(rows=scan(syms, sector, px, tf, dict(k=k, rec=rec, cf=cf, ctx=ctx, vol=vol, liq=liq, bias=bias, types=types, pats=set(pats))),
-                            tf=tf, px=px)
+                            tf=tf, px=px, names=names)
     analyze_all(st.session_state["rows"], tf, px)
     st.session_state.pop("sel", None)  # a new scan puts the chart back on the scan timeframe
     st.session_state.pop("aa_open", None)
