@@ -8,6 +8,8 @@ from collections import namedtuple
 import numpy as np
 import pandas as pd
 
+import exits
+
 K = namedtuple("K", "o h l c v")
 Pv = namedtuple("Pv", "i p t")
 BL = {"up": "Bullish", "dn": "Bearish", "ne": "Neutral"}
@@ -1173,7 +1175,11 @@ def an_analyze(daily, tf, p, sdf_start, sdf_len, now, nifty=None, vix=None, next
                        t1=geo["t1"] if geo["t1"] and geo["t1"][0] > entry else None,
                        rr=(geo["target"] - entry) / (entry - geo["stop"]), risk_pct=(entry - geo["stop"]) / entry * 100,
                        reward_pct=(geo["target"] - entry) / entry * 100, atr_to_target=(geo["target"] - entry) / geo["atr"],
-                       close=close, state=state, vol_needed=float(1.5 * full.Volume.iloc[max(0, a - 19):a + 1].mean()), hold=hold, unit=unit)
+                       close=close, state=state, vol_needed=float(1.5 * full.Volume.iloc[max(0, a - 19):a + 1].mean()), hold=hold, unit=unit,
+                       # the next five keys are for the watchlist and the exit plan only: slope = how much a sloping trigger moves per bar, valid = bars the
+                       # signal stays open (counted from ref_date), breakout_date = the bar that first closed above the trigger (None while waiting)
+                       slope=float(geo["level"](a + 1) - geo["level"](a)), atr=float(geo["atr"]), valid=int(valid), ref_date=full.index[ref],
+                       breakout_date=full.index[b] if state == "triggered" else None)
     check = f"after each {tf.lower()} close" + (" (Friday)" if tf == "Weekly" else "")
     if state == "waiting":
         left = ref + valid - a
@@ -1201,11 +1207,14 @@ def an_analyze(daily, tf, p, sdf_start, sdf_len, now, nifty=None, vix=None, next
     return done("ENTRY CONDITIONS MET", "ok")
 
 
-def an_replay(daily, tf, nifty=None, vix=None, k=5, min_cf=60, cost_pct=.30, now=None, progress=None):
+def an_replay(daily, tf, nifty=None, vix=None, k=5, min_cf=60, cost_pct=.30, now=None, progress=None, exit_cfg=None):
     """Walk forward through one stock's history. On each bar, detect bullish patterns using only the bars up to then, build the same plan,
     and follow it: wait for the breakout close, buy the NEXT bar's open (skipped if above the max buy price or below the stop), then exit at
     the stop, the target or the time limit. If one bar touches both stop and target, the stop is assumed to come first. One open signal per stock
-    at a time. The results-date, weak-volume, over-stretched and pullback rules are not replayed. Returns finished trades (R after costs)."""
+    at a time. The results-date, weak-volume, over-stretched and pullback rules are not replayed. Returns finished trades (R after costs).
+    exit_cfg: the exits.py settings. When given, every trade is ALSO followed under those exit rules (breakeven, partial booking, trailing stop, stall
+    rule) from the same entry, and the result is stored as m_r / m_how / m_bars beside the fixed stop / target result (r / how / bars), so the two can be
+    compared on identical trades. The fixed results and which trades are taken do not depend on exit_cfg."""
     if now is not None:
         daily = daily.iloc[:an_completed(daily, now)]
     full = an_resample(daily, tf)
@@ -1218,6 +1227,7 @@ def an_replay(daily, tf, nifty=None, vix=None, k=5, min_cf=60, cost_pct=.30, now
     feats = an_features(full, daily, tf, nifty, vix)
     prm, out, i = AN_TF[tf], [], start
     o, h, l, c = (full[x].to_numpy(dtype=float) for x in ["Open", "High", "Low", "Close"])
+    atr_a, ema_a = feats["atr"].to_numpy(dtype=float), feats["ema20"].to_numpy(dtype=float)
     k = min(k, 3) if tf == "Monthly" else k
     while i < n - 1:
         if progress and i % 50 == 0:
@@ -1264,14 +1274,25 @@ def an_replay(daily, tf, nifty=None, vix=None, k=5, min_cf=60, cost_pct=.30, now
                 break
             exit_at, exit_px, how = first + hold - 1, c[first + hold - 1], "time"
         risk = buy - geo["stop"]
-        out.append(dict(signal=full.index[i], entry_date=full.index[first], exit_date=full.index[exit_at], pattern=p["n"], score=score,
-                        trend=trend, how=how, bars=exit_at - first + 1, r=(exit_px - buy - buy * cost_pct / 100) / risk))
+        trade = dict(signal=full.index[i], entry_date=full.index[first], exit_date=full.index[exit_at], pattern=p["n"], score=score,
+                     trend=trend, how=how, bars=exit_at - first + 1, r=(exit_px - buy - buy * cost_pct / 100) / risk)
+        if exit_cfg is not None:  # the same trade under the exit rules; if it somehow cannot be followed, it keeps the fixed result
+            t1 = geo["t1"][0] if geo["t1"] and geo["t1"][0] > buy else None
+            m = exits.manage(o, h, l, c, first, hold, buy, geo["stop"], geo["target"], t1, atr_a, ema_a, cost_pct, exit_cfg)
+            if m["open"]:
+                trade.update(m_how=how, m_bars=trade["bars"], m_r=trade["r"])
+            else:
+                trade.update(m_how=m["how"], m_bars=m["bars"], m_r=m["r"])
+        out.append(trade)
         i = exit_at + 1
     return out
 
 
-def an_summary(trades):
-    """Results by score band, plus a plain verdict on whether higher scores did better."""
+def an_summary(trades, managed=False):
+    """Results by score band, plus a plain verdict on whether higher scores did better.
+    managed=True summarises the same trades under the exit rules (breakeven / trailing / stall; needs an_replay(exit_cfg=...))."""
+    if managed:
+        trades = [dict(x, r=x["m_r"], how=x["m_how"], bars=x["m_bars"]) for x in trades if x.get("m_r") is not None]
     def stats(t):
         r = np.array([x["r"] for x in t], dtype=float)
         if not len(r):

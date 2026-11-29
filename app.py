@@ -16,8 +16,10 @@ import streamlit as st
 import streamlit.components.v1 as components
 import yfinance as yf
 
+import exits
 import fundamentals as fm
 import news as nw
+import tracking_ui as tui
 from patterns import (ALL_NAMES, BL, CANDLE_NAMES, CARD, CHART_NAMES, EVENTS, FUND, INDICATORS, NO_PANEL, ON_PRICE, PARAMS, REF, TV_DN, TV_UP, VOL_PROFILE,
                       AN_MIN_SCORE, AN_STRONG, an_analyze, an_replay, an_summary, candles, chart_patterns, expect, indicator, label, settings, vp_spec)
 
@@ -855,6 +857,8 @@ def show_analysis(sym, res, px, sel, tk=""):
             qty = int(min(capital * risk / 100 / per, capital / q["entry"]))
             k3.markdown(f"**{qty:,} shares** · position Rs {qty * q['entry']:,.0f} · loss if stopped about Rs {qty * per:,.0f}, before costs. "
                         "A gap down can make the loss bigger.")
+            tui.watch_button(sym, res, sel, _keep_open, tk)
+            tui.exit_block(sym, res, px, sel, _keep_open, tk)
 
         for note in res["notes"]:
             st.caption("• " + note)
@@ -986,23 +990,37 @@ def _history_test(sym, tf, px, sel, tk=""):
         if len(names) > 1:
             st.caption(f"Roughly {max(1, round(len(names) * (5 if tf == 'Daily' else 1) / 60))} minute(s) or more, depending on your computer. "
                        "Changing anything on the page while it runs stops it.")
-        stamp = (tuple(names), tf, cost, str(max(px[s].index[-1] for s in names).date()))
+        xcfg = tui.exit_cfg()  # the exit rules from the sidebar; a change makes an earlier result out of date, like any other setting
+        stamp = (tuple(names), tf, cost, str(max(px[s].index[-1] for s in names).date()), exits.sig(xcfg))
         if st.button("Run history test", key=f"an_run{tk}", on_click=_keep_open, args=(sel,)):
             bar, trades, failed = st.progress(0.0, "Replaying..."), [], 0
             nifty, vix = _ref_daily("^NSEI"), _ref_daily("^INDIAVIX")
             for j, s in enumerate(names):
                 try:
-                    trades += an_replay(_naive(px[s]), tf, nifty, vix, cost_pct=cost, now=st.session_state.get("px_time") or _now_ist(),
+                    trades += an_replay(_naive(px[s]), tf, nifty, vix, cost_pct=cost, now=st.session_state.get("px_time") or _now_ist(), exit_cfg=xcfg,
                                         progress=lambda f_, j=j, s=s: bar.progress(min(1.0, (j + f_) / len(names)), f"Replaying {s}..."))
                 except Exception:
                     failed += 1
             bar.empty()
-            st.session_state["replay"] = dict(stamp=stamp, summary=an_summary(trades), failed=failed, no_market=nifty is None or vix is None)
+            st.session_state["replay"] = dict(stamp=stamp, summary=an_summary(trades), summary_m=an_summary(trades, managed=True), xcfg=xcfg,
+                                              failed=failed, no_market=nifty is None or vix is None)
         got = st.session_state.get("replay")
         if not got or got["stamp"] != stamp:
             return
-        out = got["summary"]
         fmt_ = lambda v, f_: "—" if v is None else f_.format(v)
+        row_ = lambda r, label_, style_: {"Setups": label_, "Exit style": style_, "Trades": r["n"], "Made money": fmt_(r["win"], "{:.0f}%"),
+                                          "Hit target": fmt_(r["hit"], "{:.0f}%"), "Average result": fmt_(r["avg"], "{:+.2f}R"),
+                                          "Likely range of the average": "too few trades" if r["n"] < 10 else f"{r['avg'] - 2 * r['se']:+.2f}R to {r['avg'] + 2 * r['se']:+.2f}R",
+                                          "Median bars held": fmt_(r["bars"], "{:.0f}")}
+        FIXED_X, MANAGED_X = "Fixed stop and target", "With exit rules"
+        st.markdown("**Same trades, two ways of exiting**")
+        st.dataframe(pd.DataFrame([row_(a_, lab_, sty_) for lab_, pick_ in (("All setups", lambda o_: o_["rows"][-1]), ("Passed score + trend rules", lambda o_: o_["passed"]))
+                                   for sty_, a_ in ((FIXED_X, pick_(got["summary"])), (MANAGED_X, pick_(got["summary_m"])))]),
+                     hide_index=True, use_container_width=True)
+        st.caption(f"Exit rules used: {tui.cfg_text(got['xcfg'])}. Both rows follow exactly the same entries. Change the rules in the sidebar under Exit rules "
+                   "and run the test again. A bar that touches both a stop and a target counts as the stop; costs are charged once, even when sold in parts.")
+        style = st.radio("Show the score bands and verdict below for", [FIXED_X, MANAGED_X], key=f"an_style{tk}", horizontal=True, on_change=_keep_open, args=(sel,))
+        out = got["summary_m"] if style == MANAGED_X else got["summary"]
         st.dataframe(pd.DataFrame([{"Setups": r["band"] if r["band"].startswith(("All", "Passed")) else f"Score {r['band']}", "Trades": r["n"],
                                     "Made money": fmt_(r["win"], "{:.0f}%"), "Hit target": fmt_(r["hit"], "{:.0f}%"),
                                     "Average result": fmt_(r["avg"], "{:+.2f}R"),
@@ -1075,14 +1093,16 @@ liq = sb.number_input("Min traded value (Rs Cr/day)", 0.0, value=0.0)
 bias = sb.multiselect("Bias", list(BL.values()), [BL["up"]])
 types = sb.multiselect("Pattern type", ["Candlestick", "Chart pattern"], ["Candlestick", "Chart pattern"])
 pats = sb.multiselect("Patterns", ALL_NAMES, ALL_NAMES)
-go_ = sb.button("Run scan", type="primary", use_container_width=True)
+go_ = sb.button("Run scan", type="primary", use_container_width=True, on_click=tui.goto_scanner)
 if sb.button("Refresh price data", use_container_width=True):
     load_prices.clear()
     for f in DATA.glob("px_*.pkl"):
         f.unlink()
+tui.exit_sidebar(sb)
 
 # ---------------- main ----------------
 st.title("Nifty Pattern Scanner")
+page = tui.view_switch()  # Scanner / Watchlist / Journal
 if go_:
     px = load_prices(tuple(syms))
     st.session_state["px_time"] = _prices_time(tuple(syms))
@@ -1092,6 +1112,13 @@ if go_:
     st.session_state.pop("sel", None)  # a new scan puts the chart back on the scan timeframe
     st.session_state.pop("aa_open", None)
     st.session_state.pop("replay", None)
+tui.banner()  # watchlist / position updates, on every view; nothing at all when there are none
+if page == "Watchlist":
+    tui.watchlist_view()
+    st.stop()
+if page == "Journal":
+    tui.journal_view()
+    st.stop()
 rows = st.session_state.get("rows")
 if rows is None:
     st.info("Pick your settings in the sidebar and press Run scan.")
