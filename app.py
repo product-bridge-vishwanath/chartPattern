@@ -19,9 +19,10 @@ import fundamentals as fm
 from patterns import (ALL_NAMES, BL, CANDLE_NAMES, CARD, CHART_NAMES, EVENTS, FUND, INDICATORS, NO_PANEL, ON_PRICE, PARAMS, REF, TV_DN, TV_UP, VOL_PROFILE,
                       AN_MIN_SCORE, AN_STRONG, an_analyze, an_replay, an_summary, candles, chart_patterns, expect, indicator, label, settings, vp_spec)
 
-AA = "Auto analysis"  # an indicator-style item: its entry / stop / target lines sit on the price chart and can be hidden like any overlay
-MENU = {**INDICATORS, "Trade plan": [AA]}  # what the "Indicator type" / "Indicator" dropdowns offer
-NOP = set(NO_PANEL) | {AA}  # items without their own sub-panel
+AA = "Auto analysis"  # entry / stop / target lines of the selected signal, drawn on the price chart
+PAT = "Pattern"  # the candle or chart pattern found on the selected signal, drawn on the price chart
+FIXED = [PAT, AA]  # always in the "On chart" list: they can be hidden and shown again, but have no settings and cannot be removed
+NOP = set(NO_PANEL) | set(FIXED)  # items without their own sub-panel
 
 DATA = Path("data")
 DATA.mkdir(exist_ok=True)
@@ -472,7 +473,7 @@ def draw(sym, tf, p, px, inds=(), scan_tf=None, cfgs=None, plan=None):
 
     if inds:  # computed here, on demand, for the chart being viewed only, over the whole history so they extend as far back as the candles
         for nm in inds:
-            if nm == EVENTS or nm in CARD or nm == AA:  # the E / D / S badges, the key-stats card and the Auto analysis levels are added below
+            if nm == EVENTS or nm in CARD or nm in FIXED:  # the E / D / S badges, the key-stats card, the pattern and the Auto analysis levels are added elsewhere
                 continue
             if nm == VOL_PROFILE:  # always built from the daily bars (the finest data we have), whatever timeframe is on screen
                 sp = vp_spec(px[sym], settings(nm, cfgs.get(nm)), p)
@@ -487,7 +488,9 @@ def draw(sym, tf, p, px, inds=(), scan_tf=None, cfgs=None, plan=None):
     fig.add_trace(go.Candlestick(x=full.index, open=full.Open, high=full.High, low=full.Low, close=full.Close, name=sym,
                                  increasing=dict(line=dict(color=TV_UP), fillcolor=TV_UP), decreasing=dict(line=dict(color=TV_DN), fillcolor=TV_DN)), row=1, col=1)
     col = {"up": "#13805a", "dn": "#c43d2f", "ne": "#3446c9"}[p["b"]]
-    if p["kind"] == "candle":
+    if PAT not in inds:  # hidden with the 👁 button
+        pass
+    elif p["kind"] == "candle":
         fig.add_vrect(x0=_at(sdf, df, p["s"], scan_tf, tf, -1), x1=_at(sdf, df, p["e"], scan_tf, tf, 1), fillcolor=col, opacity=.2, line_width=1,
                       line_color=col, row=1, col=1)
     else:
@@ -576,13 +579,20 @@ def _toggle_ind(name):
 
 
 def _rm_ind(name=None):
-    st.session_state["inds"] = [x for x in st.session_state.get("inds", []) if name and x != name]
-    hidden = st.session_state.get("hidden", set())
-    hidden.discard(name) if name else hidden.clear()
-    for k_ in [k_ for k_ in st.session_state if k_.startswith(f"cfg_{name}_" if name else "cfg_")]:  # an indicator that is removed goes back to its defaults
+    """Remove one indicator, or all of them (name=None). Pattern and Auto analysis always stay."""
+    inds, hidden, cfg = st.session_state.get("inds", []), st.session_state.get("hidden", set()), st.session_state.get("ind_cfg", {})
+    if name:
+        st.session_state["inds"] = [x for x in inds if x != name]
+        hidden.discard(name)
+        cfg.pop(name, None)
+        prefix = f"cfg_{name}_"
+    else:
+        st.session_state["inds"] = [x for x in inds if x in FIXED]
+        hidden.intersection_update(FIXED)
+        cfg.clear()
+        prefix = "cfg_"
+    for k_ in [k_ for k_ in st.session_state if k_.startswith(prefix)]:  # an indicator that is removed goes back to its defaults
         del st.session_state[k_]
-    cfg = st.session_state.get("ind_cfg", {})
-    cfg.pop(name, None) if name else cfg.clear()
 
 
 def _reset_cfg(name):
@@ -630,11 +640,12 @@ def _keep_open(sel):
 
 def indicator_controls(sel, sym, res, err, px):
     """Pick an indicator and add it to the chart. Nothing is calculated until one is added (Auto analysis is the exception: the scan already did it)."""
-    inds = st.session_state.setdefault("inds", [AA])  # Auto analysis starts on the chart; remove or hide it like any indicator
+    inds = st.session_state.setdefault("inds", [])
+    inds[:0] = [x for x in FIXED if x not in inds]  # Pattern and Auto analysis are always listed (first), whatever happened to the list
     with st.container(border=True):
         c1, c2, c3 = st.columns([1, 2, 1])
-        cat = c1.selectbox("Indicator type", list(MENU))
-        pick = c2.selectbox("Indicator", MENU[cat])
+        cat = c1.selectbox("Indicator type", list(INDICATORS))
+        pick = c2.selectbox("Indicator", INDICATORS[cat])
         c3.write("")
         c3.button("Add to chart", type="primary", on_click=_add_ind, args=(pick,), use_container_width=True)
         if inds:
@@ -650,7 +661,7 @@ def indicator_controls(sel, sym, res, err, px):
                         for key, sp in PARAMS[nm].items():
                             _cfg_widget(nm, key, sp)
                         st.button("Reset to defaults", key=f"rst_{nm}", on_click=_reset_cfg, args=(nm,))
-                lab = label(nm, st.session_state.get("ind_cfg", {}).get(nm))
+                lab = f"Pattern · {sel[2]}" if nm == PAT else label(nm, st.session_state.get("ind_cfg", {}).get(nm))
                 text = lab if nm in panels else f"{lab} ({'card under chart' if nm in CARD else 'on price chart'})"
                 if nm == AA and not (res and res["plan"]):
                     text += " · no trade plan for this signal, so nothing to draw"
@@ -661,7 +672,8 @@ def indicator_controls(sel, sym, res, err, px):
                     i = panels.index(nm)
                     n2.button("▲", key=f"up_{nm}", on_click=_mv_ind, args=(nm, -1), disabled=i == 0, use_container_width=True)
                     n3.button("▼", key=f"dn_{nm}", on_click=_mv_ind, args=(nm, 1), disabled=i == len(panels) - 1, use_container_width=True)
-                n4.button("✕", key=f"rm_{nm}", on_click=_rm_ind, args=(nm,), use_container_width=True)
+                if nm not in FIXED:  # Pattern and Auto analysis can only be hidden or shown
+                    n4.button("✕", key=f"rm_{nm}", on_click=_rm_ind, args=(nm,), use_container_width=True)
             st.button("Clear all", on_click=_rm_ind)
         with st.expander("View auto analyse details", expanded=st.session_state.get("aa_open") == sel):
             if res is None:
