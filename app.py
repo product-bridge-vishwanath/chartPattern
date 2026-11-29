@@ -27,6 +27,19 @@ RANK = {t: i for i, t in enumerate(TFS)}
 
 st.set_page_config(page_title="Nifty Pattern Scanner", layout="wide")
 
+# Selectboxes are plain dropdowns, but Streamlit renders them with a text input, so on a phone the keyboard pops up.
+# inputmode="none" tells the browser not to show the on-screen keyboard for them (a desktop keyboard can still type to jump).
+# Text / number fields and the searchable multiselects are left alone. The script runs in the component iframe and patches the parent page.
+components.html("""<script>
+const d = window.parent.document;
+if (!window.parent.__noKbSelect) {
+  window.parent.__noKbSelect = true;
+  const fix = () => d.querySelectorAll('[data-testid="stSelectbox"] input').forEach(i => { if (i.inputMode !== "none") i.inputMode = "none"; });
+  new MutationObserver(fix).observe(d.body, {childList: true, subtree: true});
+  fix();
+}
+</script>""", height=0)
+
 
 @st.cache_data(ttl=86400)
 def load_universe(name):
@@ -786,7 +799,10 @@ def show_analysis(sym, res, px):
 
 def _history_test(sym, tf, px):
     """Replay the same rules over past data, so the score can be judged by results instead of taken on trust."""
-    with st.expander("Have these rules worked before? Run the history test"):
+    # Streamlit re-draws an expander closed on a rerun when what is inside it changes (the progress bar, the result table), so the open state is
+    # kept here: it turns on when the user touches anything inside and stays on for this stock.
+    opened = lambda: st.session_state.update(an_open=sym)
+    with st.expander("Have these rules worked before? Run the history test", expanded=st.session_state.get("an_open") == sym):
         st.caption("Walks through past prices one bar at a time, using only what was known then: same patterns (bullish, confidence 60+, medium "
                    "sensitivity), score, trigger, stop and target. Buys the next bar's open after the breakout close.")
         for key_, dflt in (("an_scope", "This stock"), ("an_cost", 0.30)):
@@ -795,14 +811,14 @@ def _history_test(sym, tf, px):
         every = f"All {len(px)} scanned stocks (better sample, slow)"
         if st.session_state["an_scope"] != "This stock":
             st.session_state["an_scope"] = every
-        scope = c1.radio("Test on", ["This stock", every], key="an_scope", horizontal=True)
-        cost = c2.number_input("Round-trip costs + slippage (%)", 0.0, 2.0, step=0.05, key="an_cost", format="%.2f")
+        scope = c1.radio("Test on", ["This stock", every], key="an_scope", horizontal=True, on_change=opened)
+        cost = c2.number_input("Round-trip costs + slippage (%)", 0.0, 2.0, step=0.05, key="an_cost", format="%.2f", on_change=opened)
         names = [sym] if scope == "This stock" else list(px)
         if len(names) > 1:
             st.caption(f"Roughly {max(1, round(len(names) * (5 if tf == 'Daily' else 1) / 60))} minute(s) or more, depending on your computer. "
                        "Changing anything on the page while it runs stops it.")
         stamp = (tuple(names), tf, cost, str(max(px[s].index[-1] for s in names).date()))
-        if st.button("Run history test", key="an_run"):
+        if st.button("Run history test", key="an_run", on_click=opened):
             bar, trades, failed = st.progress(0.0, "Replaying..."), [], 0
             nifty, vix = _ref_daily("^NSEI"), _ref_daily("^INDIAVIX")
             for j, s in enumerate(names):
