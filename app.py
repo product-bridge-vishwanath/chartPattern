@@ -3,6 +3,7 @@
 import hashlib
 import json
 import pickle
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -686,20 +687,54 @@ def _prices_time(symbols):
     return pd.Timestamp(datetime.fromtimestamp(files[-1].stat().st_mtime, timezone(timedelta(hours=5, minutes=30))).replace(tzinfo=None))
 
 
-def run_analysis(sym, scan_tf, p, px):
-    """Gather what the report needs (price history, Nifty, VIX, results date) and analyse this one signal."""
+def run_analysis(sym, scan_tf, p, px, earn=False):
+    """Gather what the report needs (price history, Nifty, VIX, results date) and analyse this one signal.
+    earn: the stock's earnings-date table when the caller already has it (None = Yahoo failed); False = fetch it here."""
     d, now = _naive(px[sym]), _now_ist()
     sdf = tf_df(d, scan_tf)  # the same frame the scan ran on; the pattern's bar numbers refer to it
     nxt, known = None, False
     try:
-        earn = fund_events(sym)["earn"]
-        known = len(earn) > 0
-        ahead = earn.index[earn.index >= now.normalize()]
-        nxt = ahead.min() if len(ahead) else None
+        if earn is False:
+            earn = fund_events(sym)["earn"]
+        known = earn is not None and len(earn) > 0
+        if known:
+            ahead = earn.index[earn.index >= now.normalize()]
+            nxt = ahead.min() if len(ahead) else None
     except Exception:
         pass
     return an_analyze(d, scan_tf, p, sdf.index[0], len(sdf), now, _ref_daily("^NSEI"), _ref_daily("^INDIAVIX"), nxt, known,
                       st.session_state.get("px_time"))
+
+
+def _earn_dates(sym):
+    try:
+        return fm.get_events(sym)["earn"]
+    except Exception:
+        return None
+
+
+def setup_label(res):
+    """'69; T' / '41; NT'. T = the analysis found a trade plan (entry, stop and target; it may still be waiting for its breakout),
+    NT = it ruled the trade out. The score is '—' when the analysis stopped before scoring (bearish pattern, bar not closed yet)."""
+    sc = "—" if res["score"] is None else f"{res['score']:g}"
+    return f"{sc}; {'T' if res['plan'] else 'NT'}"
+
+
+def analyze_all(rows, scan_tf, px):
+    """Auto analyze every scanned signal (same analysis as the single-stock button) and put the result in each row's 'Setup score'."""
+    if not rows:
+        return
+    bar = st.progress(0.0, "Fetching results dates...")
+    syms = sorted({r["Symbol"] for r in rows})
+    with ThreadPoolExecutor(6) as pool:  # Yahoo calls are the slow part, so they run side by side; the analysis itself is quick
+        earn = dict(zip(syms, pool.map(_earn_dates, syms)))
+    for j, r in enumerate(rows):
+        bar.progress((j + 1) / len(rows), f"Analyzing {r['Symbol']} ({j + 1} of {len(rows)})...")
+        try:
+            r["Setup score"] = setup_label(run_analysis(r["Symbol"], scan_tf, r["_p"], px, earn=earn[r["Symbol"]]))
+        except Exception:
+            r["Setup score"] = "error"
+    bar.empty()
 
 
 def show_analysis(sym, res, px):
@@ -892,6 +927,7 @@ if go_:
     st.session_state["px_time"] = _prices_time(tuple(syms))
     st.session_state.update(rows=scan(syms, sector, px, tf, dict(k=k, rec=rec, cf=cf, ctx=ctx, vol=vol, liq=liq, bias=bias, types=types, pats=set(pats))),
                             tf=tf, px=px)
+    analyze_all(st.session_state["rows"], tf, px)
     st.session_state.pop("sel", None)  # a new scan puts the chart back on the scan timeframe
     st.session_state.pop("analyze", None)
     st.session_state.pop("replay", None)
@@ -905,8 +941,15 @@ if not rows:
     st.warning("No patterns match. Try a longer window, lower confidence, or higher sensitivity.")
     st.stop()
 view = pd.DataFrame([{k_: v_ for k_, v_ in r.items() if k_ != "_p"} for r in rows])
+if "Setup score" in view:  # right after Confidence
+    cols_ = [c_ for c_ in view.columns if c_ != "Setup score"]
+    cols_.insert(cols_.index("Confidence") + 1, "Setup score")
+    view = view[cols_]
 ev = st.dataframe(view, hide_index=True, use_container_width=True, on_select="rerun", selection_mode="single-row",
-                  column_config={"Confidence": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d%%")})
+                  column_config={"Confidence": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d%%"),
+                                 "Setup score": st.column_config.TextColumn(
+                                     help="Auto analysis score out of 100, then T = a trade plan exists (entry, stop, target; it may still be waiting "
+                                          "for its breakout) or NT = no trade. Select a row for the full analysis.")})
 if ev.selection.rows:
     r = rows[ev.selection.rows[0]]
     scan_tf = st.session_state["tf"]
