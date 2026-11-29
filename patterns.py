@@ -725,3 +725,581 @@ def vp_spec(daily, cfg, p):
                       f"{_vp_zr((pr['val'], pr['vah']))} ({cfg['va']}%) · high-volume zones: {hv}")
     summary = dict(last=last, levels=levels, ahead=vp_context(sorted(shown, key=lambda x: VP_PROFILES.index(x["kind"])), last, p))
     return dict(base, summary=summary, draw=lambda fig, row: _vp_draw(fig, row, main, zoned, cfg, last))
+
+
+# ---------- auto analyze ----------
+# A rule-based trade plan for the selected stock, following cheatsheet.md. It only runs when "Auto analyze" is pressed.
+# - The SCORE (0-100) counts how many independent confirmations agree. It is NOT a probability of winning. The weights are a judgement call made
+#   from the cheatsheet, not fitted to data; an_replay() is how to check whether higher scores really did better.
+# - HARD RULES (2:1 reward-to-risk, room under resistance, stop width, results date, ...) override the score.
+# - The plan (trigger, stop, target) is fixed from the bars available when the signal appeared, so later prices cannot rewrite it.
+# - Indicators use their standard settings (not the chart's customised ones), so scores stay comparable between stocks and with the replay.
+# - Long (buy) side only, like the cheatsheet.
+AN_WEIGHTS = {  # family -> {check: points}. Related indicators share one family, so they cannot pile up as if they were independent. Total 100.
+    "Trend": {"above50": 4, "above200": 5, "ma_stack": 3, "ma_slope": 2, "structure": 4, "adx": 3, "higher_tf": 4},
+    "Momentum": {"rsi": 6, "macd": 6, "stoch_harsi": 3},
+    "Volume": {"breakout_vol": 8, "obv": 6, "cmf": 6},
+    "Structure": {"pattern": 6, "room": 8, "support": 6},
+    "Context": {"nifty": 8, "rs": 8, "vix": 4},
+}
+AN_TF = {  # per timeframe: bars a signal stays open for its trigger, bars to hold before giving up, widest stop allowed (% of entry)
+    "Daily": dict(valid_candle=3, valid_chart=10, hold_candle=20, hold_chart=40, max_stop=8.0, unit="trading day"),
+    "Weekly": dict(valid_candle=3, valid_chart=8, hold_candle=12, hold_chart=26, max_stop=15.0, unit="week"),
+    "Monthly": dict(valid_candle=2, valid_chart=4, hold_candle=6, hold_chart=12, max_stop=25.0, unit="month"),
+}
+AN_MIN_RR, AN_MIN_SCORE, AN_STRONG = 2.0, 55, 70
+AN_RESULTS_DAYS = 14  # wait if quarterly results are due within this many calendar days
+AN_EXTENDED = 3.0  # wait if price is more than this many ATRs above the 20 EMA
+AN_BANDS = [("below 55", 0, AN_MIN_SCORE), ("55 to 69", AN_MIN_SCORE, AN_STRONG), ("70 and above", AN_STRONG, 101)]
+
+
+def an_resample(daily, tf):
+    if tf == "Daily":
+        return daily
+    try:
+        r = daily.resample("W-FRI" if tf == "Weekly" else "ME")
+    except ValueError:  # older pandas
+        r = daily.resample("W-FRI" if tf == "Weekly" else "M")
+    return r.agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"}).dropna()
+
+
+def an_completed(frame, now):
+    """How many bars of frame have closed. now is Indian time; NSE closes 15:30, with 15 minutes allowed for the data to settle."""
+    if not len(frame):
+        return 0
+    last = frame.index[-1].date()
+    still_open = last > now.date() or (last == now.date() and (now.hour, now.minute) < (15, 45))
+    return len(frame) - 1 if still_open else len(frame)
+
+
+def an_features(full, daily, tf, nifty=None, vix=None):
+    """Every indicator the score uses, one row per bar of the trade timeframe. All are backward-looking: a row never uses later bars,
+    which is what lets the replay reuse them. nifty / vix are DAILY close series (or None)."""
+    c = full.Close
+    line = lambda name, i=0: indicator(full, name)["lines"][i][1]
+    f = pd.DataFrame(index=full.index)
+    dc = daily.Close
+    s50, s200 = dc.rolling(50).mean(), dc.rolling(200).mean()
+    f["sma50"], f["sma200"] = _align(s50, full.index), _align(s200, full.index)
+    f["sma50_prev"] = _align(s50.shift(20), full.index)
+    f["ema20"] = line("20 EMA")
+    f["adx"], f["pdi"], f["mdi"] = line("ADX (14)", 0), line("ADX (14)", 1), line("ADX (14)", 2)
+    f["rsi"] = _rsi(c, 14)
+    macd = indicator(full, "MACD (12,26,9)")
+    f["hist"] = macd["bars"][0][1]
+    f["hist_prev"] = f["hist"].shift()
+    f["rsi_prev"] = f["rsi"].shift()
+    f["k"], f["d"] = line("Stochastic (14,3,3)", 0), line("Stochastic (14,3,3)", 1)
+    ho, _, _, hc = _harsi(full.Open, full.High, full.Low, c)
+    f["harsi_up"] = (hc >= ho).where(ho.notna()).astype(float)
+    f["vol_ratio"] = full.Volume / full.Volume.shift().rolling(20).mean()  # against the 20 bars BEFORE this one
+    f["vol_avg"] = full.Volume.rolling(20).mean()
+    f["obv"], f["obv_avg"] = line("OBV", 0), line("OBV", 1)
+    f["cmf"] = line("CMF (20)")
+    f["atr"] = line("ATR (14)")
+    mid, sd = c.rolling(20).mean(), c.rolling(20).std(ddof=0)
+    f["bb_width"] = 4 * sd / mid
+    f["bb_rank"] = f["bb_width"].rolling(120, min_periods=60).rank(pct=True)
+    # higher timeframe: weekly 20 EMA for daily signals, 10-month average for weekly ones; only finished weeks / months are used
+    higher = {"Daily": "Weekly", "Weekly": "Monthly"}.get(tf)
+    f["higher_ok"] = np.nan
+    if higher:
+        h = an_resample(daily, higher).Close
+        avg = h.ewm(span=20, adjust=False, min_periods=20).mean() if higher == "Weekly" else h.rolling(10).mean()
+        ok = ((h > avg) & (avg > avg.shift())).astype(float).where(avg.shift().notna())
+        f["higher_ok"] = _align(ok.dropna(), full.index) if ok.notna().any() else np.nan
+    f["nifty_pts"] = f["rs_ok"] = f["vix_ok"] = np.nan
+    if nifty is not None and len(nifty) > 200:
+        a, b = nifty.rolling(50).mean(), nifty.rolling(200).mean()
+        pts = (0.5 * (nifty > a) + 0.5 * (nifty > b)).where(b.notna())
+        f["nifty_pts"] = _align(pts.dropna(), full.index)
+        rs = c / _align(nifty, full.index)
+        f["rs_ok"] = (rs > rs.rolling(20).mean()).astype(float).where(rs.rolling(20).mean().notna())
+    if vix is not None and len(vix) > 20:
+        avg = vix.rolling(20).mean()
+        f["vix_ok"] = _align((vix <= avg).astype(float).where(avg.notna()).dropna(), full.index)
+    return f
+
+
+def _an_line(seg, i):
+    i1, p1, i2, p2, _ = seg
+    return p2 if i2 == i1 else p1 + (p2 - p1) * (i - i1) / (i2 - i1)
+
+
+def an_trigger(full, p):
+    """(level(bar), description). The price a bar must CLOSE above before there is an entry."""
+    if p["kind"] == "candle":
+        hi = float(full.High.iloc[p["s"]:p["e"] + 1].max())
+        return (lambda i: hi), "the high of the candle pattern"
+    dashed = [x for x in p["ln"] if x[4] == 1]
+    if dashed:
+        return (lambda i: _an_line(dashed[0], i)), "the pattern's neckline / rim"
+    solid = [x for x in p["ln"] if x[4] == 0]
+    if solid:
+        upper = max(solid, key=lambda x: x[3])
+        return (lambda i: _an_line(upper, i)), "the pattern's upper line"
+    hi = float(full.High.iloc[p["s"]:p["e"] + 1].max())
+    return (lambda i: hi), "the pattern high"
+
+
+def _an_swing_low(full, p, r):
+    """The price below which the pattern idea is wrong, using bars up to r."""
+    if p["kind"] == "candle":
+        return float(full.Low.iloc[p["s"]:p["e"] + 1].min()), "the candle pattern's low"
+    if p["n"] in ("Double Bottom", "Inverse Head & Shoulders"):
+        return float(full.Low.iloc[p["e"]]), "the second low" if p["n"] == "Double Bottom" else "the right shoulder"
+    solid = [x for x in p["ln"] if x[4] == 0]
+    if len(solid) > 1:
+        return float(min(_an_line(x, r) for x in solid)), "the pattern's lower line"
+    return float(full.Low.iloc[max(0, r - 9):r + 1].min()), "the low of the last 10 bars (the handle)"
+
+
+def _an_map(full, daily_upto, r):
+    """Price levels known at bar r: (resistance, support) as lists of (low, high, name). Uses the app's Support / Resistance, volume profile,
+    Fibonacci and 52-week high."""
+    d = full.iloc[max(0, r - 249):r + 1]
+    zones = [(a, b, f"support / resistance zone ({n} touches)") for a, b, n in _levels(d)]
+    cfg = settings(VOL_PROFILE)
+    pocs = []
+    for kind in VP_PROFILES:
+        pr = vp_build(daily_upto, kind, cfg)
+        if pr:
+            zones += [(a, b, f"{kind.lower()} high-volume zone") for a, b in pr["hv"]]
+            pocs.append((pr["poc"], pr["poc"], f"{kind.lower()} POC"))
+    hi52 = float(daily_upto.High.tail(252).max())
+    extra = [(hi52, hi52, "52-week high")]
+    fib = []
+    pv = pivots(d.High.values.astype(float), d.Low.values.astype(float), 4)
+    if len(pv) > 1 and pv[-1].t == "H":
+        lo, hi = sorted((pv[-2].p, pv[-1].p))
+        fib = [(hi - x * (hi - lo),) * 2 + (f"Fib {x * 100:.1f}%",) for x in (.382, .5, .618)]
+    return zones + extra, zones + pocs + fib
+
+
+def an_geometry(full, daily, feats, p, tf, r):
+    """Trigger, stop, targets and the highest sensible buy price, using only bars up to r (the bar on which the signal was known)."""
+    atr = float(feats.atr.iloc[r])
+    if not np.isfinite(atr) or atr <= 0:
+        return None
+    base_level, level_what = an_trigger(full, p)
+    upto = daily[daily.index <= full.index[r]]
+    resist, support = _an_map(full, upto, r)
+    # Resistance starting within half an ATR of the trigger is the same barrier the breakout has to clear, not a separate obstacle after it:
+    # raise the trigger to the top of that zone (by 1 ATR at most), so the close has to get through all of it.
+    trig0 = trig = float(base_level(r))
+    cleared = []
+    for z in sorted(resist, key=lambda z: z[0]):
+        if z[0] <= trig + .5 * atr and trig < z[1] <= trig0 + atr:
+            trig = float(z[1])
+            cleared.append("the " + z[2])
+    if cleared:
+        level_what += f", raised to also clear {' and '.join(dict.fromkeys(cleared))} just above it"
+    lift = trig - trig0
+    level = lambda i: base_level(i) + lift
+    entry = trig + .1 * atr
+    low, low_what = _an_swing_low(full, p, r)
+    stop, stop_why = low - .25 * atr, f"just below {low_what}"
+    if entry - stop < atr:
+        stop, stop_why = entry - 1.5 * atr, f"1.5 x ATR below entry ({low_what} is so close that normal noise would hit it)"
+    elif entry - stop > 3 * atr:
+        stop, stop_why = entry - 2 * atr, f"2 x ATR below entry ({low_what} is more than 3 ATR away)"
+    risk = entry - stop
+    if risk <= 0 or stop <= 0:
+        return None
+    above = sorted((z for z in resist if z[0] > entry), key=lambda z: z[0])
+    inside = [z for z in resist if z[0] <= entry < z[1] - .25 * atr]
+    first = above[0] if above else None
+    room = None if first is None else (first[0] - entry) / risk
+    tg = p.get("tg")
+    if tg and tg > entry:
+        target, target_why = float(tg), "the pattern's measured-move target"
+    else:
+        far = next((z for z in above if (z[0] - entry) / risk >= AN_MIN_RR), None)
+        if far:
+            target, target_why = float(far[0]), f"the first {far[2]} that pays at least {AN_MIN_RR:g}:1"
+        elif not above:
+            target, target_why = entry + AN_MIN_RR * risk, f"a {AN_MIN_RR:g}:1 projection (no resistance found above, so no chart level to aim at)"
+        else:
+            target, target_why = None, ""
+    t1 = first if (first is not None and target is not None and room >= 1 and first[0] < target - 1e-9) else None
+    rr = None if target is None else (target - entry) / risk
+    max_buy = None if target is None else min(trig + .5 * atr, (target + AN_MIN_RR * stop) / (1 + AN_MIN_RR))
+    lo_s = stop - .5 * atr
+    held = [z for z in support if z[1] >= lo_s and z[0] <= entry and (z[0] + z[1]) / 2 < entry]
+    for key, name in (("ema20", "20 EMA"), ("sma50", "50 SMA")):
+        v = float(feats[key].iloc[r])
+        if lo_s <= v < entry:
+            held.append((v, v, name))
+    fails = []
+    if target is None:
+        fails.append(f"No chart level gives {AN_MIN_RR:g}:1 reward-to-risk; resistance sits in the way.")
+    elif rr < AN_MIN_RR - 1e-9:
+        fails.append(f"Reward-to-risk is only {rr:.1f}:1 (at least {AN_MIN_RR:g}:1 is required).")
+    if room is not None and room < 1:
+        fails.append(f"Resistance is too close: the {first[2]} at Rs {first[0]:,.1f} leaves {room:.1f}R of room (R = the amount risked).")
+    if risk / entry * 100 > AN_TF[tf]["max_stop"]:
+        fails.append(f"The stop is {risk / entry * 100:.1f}% away, wider than the {AN_TF[tf]['max_stop']:g}% limit for {tf} signals.")
+    # Two different "wrong" prices: before entry, the idea is cancelled only if the PATTERN breaks (a close below its low); the stop is where a
+    # bought position is sold. They differ when the pattern's low is far away and the stop had to be pulled closer.
+    cancel, cancel_what = float(low - .25 * atr), low_what
+    return dict(level=level, level_what=level_what, trigger=trig, entry=entry, stop=float(stop), stop_why=stop_why, cancel=cancel,
+                cancel_what=cancel_what, risk=risk, atr=atr,
+                target=target, target_why=target_why, t1=None if t1 is None else (float(t1[0]), t1[2]), rr=rr, max_buy=max_buy,
+                first=first, above=above, room=room, inside=inside, held=held, fails=fails)
+
+
+def an_score(full, feats, p, geo, a, breakout=None):
+    """The checks at bar a. breakout is the bar that closed above the trigger (None while waiting: its volume cannot be judged yet, so that
+    check is left out of the total instead of counting against the setup). Returns (score, items, family -> % or None, coverage %)."""
+    x = feats.iloc[a]
+    c = float(full.Close.iloc[a])
+    have = lambda *v: all(pd.notna(q) for q in v)
+    out = {}
+
+    def put(key, value, text):
+        out[key] = (None if value is None else float(value), text)
+
+    put("above50", c > x.sma50 if have(x.sma50) else None, "Close above the 50-day SMA")
+    put("above200", c > x.sma200 if have(x.sma200) else None, "Close above the 200-day SMA")
+    put("ma_stack", x.sma50 > x.sma200 if have(x.sma50, x.sma200) else None, "50-day SMA above the 200-day SMA")
+    put("ma_slope", x.sma50 > x.sma50_prev if have(x.sma50, x.sma50_prev) else None, "50-day SMA rising")
+    d = full.iloc[max(0, a - 119):a + 1]
+    pv = pivots(d.High.values.astype(float), d.Low.values.astype(float), 4)
+    hs, ls = [q.p for q in pv if q.t == "H"][-2:], [q.p for q in pv if q.t == "L"][-2:]
+    put("structure", ((hs[1] > hs[0]) + (ls[1] > ls[0])) / 2 if len(hs) == 2 and len(ls) == 2 else None,
+        "Higher swing highs and higher swing lows (half marks for one of the two)")
+    put("adx", x.adx >= 20 and x.pdi > x.mdi if have(x.adx) else None,
+        f"ADX {x.adx:.0f}: at least 20 with +DI above -DI" if have(x.adx) else "ADX")
+    put("higher_tf", x.higher_ok if have(x.higher_ok) else None, "Higher timeframe is in an uptrend (above a rising average)")
+    if have(x.rsi, x.rsi_prev):
+        dip = 40 <= x.rsi < 50 and x.rsi > x.rsi_prev and have(x.sma200) and c > x.sma200
+        put("rsi", 1 if 50 <= x.rsi <= 70 or dip else .5 if 70 < x.rsi <= 80 else 0,
+            f"RSI {x.rsi:.0f}: 50 to 70, or turning up from 40 to 50 in an uptrend (half marks at 70 to 80)")
+    else:
+        put("rsi", None, "RSI")
+    put("macd", .5 * (x["hist"] > 0) + .5 * (x["hist"] > x.hist_prev) if have(x["hist"], x.hist_prev) else None,
+        "MACD histogram above zero (half) and rising (half)")
+    put("stoch_harsi", .5 * (x.k > x.d) + .5 * x.harsi_up if have(x.k, x.d, x.harsi_up) else None,
+        "Stochastic %K above %D (half) and a green HARSI candle (half)")
+    if breakout is None:
+        put("breakout_vol", None, "Breakout volume at least 1.5 x average (judged once price breaks out)")
+    else:
+        v = feats.vol_ratio.iloc[breakout]
+        put("breakout_vol", (1 if v >= 1.5 else .4 if v >= 1 else 0) if pd.notna(v) else None,
+            f"Breakout volume {v:.1f} x the previous 20-bar average (1.5 x for full marks)" if pd.notna(v) else "Breakout volume")
+    put("obv", x.obv > x.obv_avg if have(x.obv, x.obv_avg) else None, "OBV above its 20-bar average")
+    put("cmf", x.cmf > 0 if have(x.cmf) else None, f"Chaikin Money Flow {x.cmf:+.2f}: above zero" if have(x.cmf) else "Chaikin Money Flow")
+    put("pattern", max(0.0, min(1.0, (p["cf"] - 50) / 40)), f"Pattern quality: {p['n']} at {p['cf']}% scanner confidence")
+    room = geo["room"]
+    put("room", 1 if room is None or room >= AN_MIN_RR else .4 if room >= 1 else 0,
+        "No resistance found above the entry" if room is None else f"Room to the first resistance: {room:.1f}R (2R for full marks)")
+    names = ", ".join(dict.fromkeys(z[2] for z in geo["held"]))
+    put("support", bool(geo["held"]), f"Support between the stop and the entry: {names}" if names else "No support found between the stop and the entry")
+    put("nifty", x.nifty_pts if have(x.nifty_pts) else None, "Nifty 50 above its 50-day (half) and 200-day (half) SMA")
+    put("rs", x.rs_ok if have(x.rs_ok) else None, "Relative strength vs Nifty 50 above its 20-bar average")
+    put("vix", x.vix_ok if have(x.vix_ok) else None, "India VIX at or below its 20-day average (calm)")
+
+    items, fam, got_all, max_all = [], {}, 0.0, 0.0
+    for family, checks in AN_WEIGHTS.items():
+        got = avail = 0.0
+        for key, pts in checks.items():
+            value, text = out[key]
+            items.append(dict(family=family, key=key, text=text, points=pts, value=value))
+            if value is not None:
+                got += pts * value
+                avail += pts
+        fam[family] = None if not avail else 100 * got / avail
+        got_all += got
+        max_all += avail
+    possible = sum(sum(v.values()) for v in AN_WEIGHTS.values()) - (AN_WEIGHTS["Volume"]["breakout_vol"] if breakout is None else 0)
+    return int(round(100 * got_all / max_all)) if max_all else 0, items, fam, int(round(100 * max_all / possible))
+
+
+def an_when(frame, tf, from_bar, ahead):
+    """Calendar date of the bar `ahead` bars after from_bar. Future dates count weekdays only (NSE holidays are not known here)."""
+    j = from_bar + ahead
+    if j < len(frame):
+        return frame.index[j]
+    last, more = frame.index[-1], j - (len(frame) - 1)
+    if tf == "Daily":
+        return last + pd.offsets.BDay(more)
+    if tf == "Weekly":
+        return last + pd.Timedelta(weeks=more)
+    return last + pd.offsets.MonthEnd(more)
+
+
+def an_confirm(full, geo, start, end):
+    """First bar in start..end that closes above the trigger: ('triggered', bar), ('failed', bar) if one closed below the pattern's
+    cancel level first, else ('waiting', None)."""
+    for j in range(start, end + 1):
+        cl_ = float(full.Close.iloc[j])
+        if cl_ > geo["level"](j):
+            return "triggered", j
+        if cl_ < geo["cancel"]:
+            return "failed", j
+    return "waiting", None
+
+
+def an_analyze(daily, tf, p, sdf_start, sdf_len, now, nifty=None, vix=None, next_results=None, results_known=False, fetched=None):
+    """The full report for one scanned signal. p's bar numbers refer to the scan frame: the sdf_len bars starting at date sdf_start.
+    next_results: date of the next quarterly results; results_known: False when Yahoo's calendar could not be fetched.
+    fetched: when the prices were downloaded. A bar still open at that moment holds only part of its session, however late it is read."""
+    as_of = now if fetched is None else min(now, fetched)
+    every = an_resample(daily, tf)
+    shift = every.index.get_loc(sdf_start)
+    m = an_completed(every, as_of)
+    full = every.iloc[:m]
+    q = dict(p, s=p["s"] + shift, e=p["e"] + shift, ln=[(a + shift, b, c + shift, d_, s) for a, b, c, d_, s in p["ln"]])
+    det = shift + sdf_len - 1  # the bar the scan saw the pattern on
+    res = dict(verdict="NO TRADE", tone="no", why=[], notes=[], score=None, items=[], families={}, coverage=0, plan=None, timing=[], todo=[],
+               asof=full.index[-1] if m else None, tf=tf, pattern=p["n"])
+
+    def done(verdict, tone, *why):
+        res.update(verdict=verdict, tone=tone, why=list(why) + res["why"])
+        return res
+
+    if p["b"] == "dn":
+        return done("NO TRADE", "no", f"{p['n']} is a bearish pattern. This plan covers buying only (as the cheatsheet does). "
+                                      "Treat it as a caution and wait for a fresh bullish setup.")
+    if q["e"] >= m:
+        return done("WAIT", "wait", f"The {tf.lower()} bar that completes this pattern had not closed when these prices were downloaded. "
+                                    "The pattern can still disappear. After it closes, press Refresh price data and run the scan again.")
+    a = m - 1
+    candle = p["kind"] == "candle"
+    ref = q["e"] if candle else min(det, a)
+    prm = AN_TF[tf]
+    valid, hold = prm["valid_candle" if candle else "valid_chart"], prm["hold_candle" if candle else "hold_chart"]
+    daily_done = daily.iloc[:an_completed(daily, as_of)]
+    feats = an_features(full, daily_done, tf, nifty, vix)
+    geo = an_geometry(full, daily_done, feats, q, tf, ref)
+    if geo is None:
+        return done("NO TRADE", "no", "There is not enough price history to measure volatility (ATR) and place a stop.")
+
+    if float(full.Close.iloc[ref]) > geo["level"](ref):  # a chart pattern the scan first saw already broken out: find where that run began
+        state, b = "triggered", ref
+        while b - 1 > q["e"] and float(full.Close.iloc[b - 1]) > geo["level"](b - 1):
+            b -= 1
+    else:  # the same walk the replay does: bars after the one on which the plan was drawn up
+        state, b = an_confirm(full, geo, ref + 1, min(a, ref + valid))
+    score, items, fam, coverage = an_score(full, feats, q, geo, a, b if state == "triggered" else None)
+    res.update(score=score, items=items, families=fam, coverage=coverage)
+    close, atr = float(full.Close.iloc[a]), float(feats.atr.iloc[a])
+    expires = an_when(full, tf, ref, valid)
+    unit = prm["unit"]
+    blocks, waits = list(geo["fails"]), []
+
+    if state == "failed":
+        blocks.insert(0, f"The setup failed: price closed below Rs {geo['cancel']:,.1f} (under {geo['cancel_what']}) on {full.index[b]:%d %b %Y}, "
+                         "before any breakout.")
+    elif state == "waiting" and a >= ref + valid:
+        blocks.insert(0, f"The signal expired: no close above the trigger within {valid} {unit}s.")
+    if state == "triggered" and geo["target"] is not None:
+        after = full.iloc[b + 1:a + 1]
+        for day, row in after.iterrows():
+            if row.Low <= geo["stop"]:
+                blocks.insert(0, f"This plan already hit its stop on {day:%d %b %Y}.")
+                break
+            if row.High >= geo["target"]:
+                blocks.insert(0, f"This move already reached the target on {day:%d %b %Y}. It is too late to enter.")
+                break
+        if a - b >= hold:
+            blocks.insert(0, f"The breakout was {a - b} {unit}s ago, past this plan's holding window.")
+
+    if fam.get("Trend") is not None and fam["Trend"] < 40:
+        blocks.append(f"The trend is against this trade (trend checks {fam['Trend']:.0f}%, at least 40% needed).")
+    if score < AN_MIN_SCORE:
+        blocks.append(f"Too few confirmations: score {score}, at least {AN_MIN_SCORE} needed.")
+
+    buy_now = None
+    if state == "triggered" and geo["target"] is not None:
+        if close > geo["max_buy"]:
+            waits.append(f"Price (Rs {close:,.1f}) has run past the highest sensible buy price (Rs {geo['max_buy']:,.1f}). Do not chase it. "
+                         f"Look again only if it pulls back to Rs {geo['level'](a):,.1f} to {geo['max_buy']:,.1f}.")
+        elif close <= geo["level"](a):
+            waits.append(f"Price broke out on {full.index[b]:%d %b %Y} but has slipped back under the trigger (Rs {geo['level'](a):,.1f}). "
+                         "Wait for a close back above it.")
+        else:
+            buy_now = close
+        v = feats.vol_ratio.iloc[b]
+        if pd.notna(v) and v < 1:
+            waits.append(f"The breakout came on weak volume ({v:.1f} x average). The cheatsheet treats low-volume breakouts as suspect.")
+        elif pd.notna(v) and v < 1.5:
+            res["notes"].append(f"Breakout volume was {v:.1f} x average, short of the cheatsheet's 1.5 x. Treat the breakout as less convincing.")
+        # room was first measured from the planned entry; if buying now, measure it again from today's price
+        near = next((z for z in geo["above"] if z[0] > close), None)
+        if buy_now is not None and near is not None and near[0] < geo["target"] and (near[0] - close) / (close - geo["stop"]) < 1:
+            waits.append(f"From today's price there is less than 1R of room to the {near[2]} at Rs {near[0]:,.1f}. Wait for a close above it, "
+                         "or a pullback.")
+            buy_now = None
+    ext = (close - float(feats.ema20.iloc[a])) / atr
+    if ext > AN_EXTENDED:
+        waits.append(f"Price is stretched {ext:.1f} ATR above its 20 EMA. Wait for a pullback or a tight pause.")
+    today = pd.Timestamp(now.date())
+    if next_results is not None and 0 <= (next_results - today).days <= AN_RESULTS_DAYS:
+        waits.append(f"Quarterly results are due {next_results:%d %b %Y} (in {(next_results - today).days} days). A results gap can jump "
+                     "straight past a stop. Look again after they are out.")
+    elif next_results is not None:
+        res["notes"].append(f"Next results: {next_results:%d %b %Y}. Decide before then whether to hold through them.")
+    else:
+        res["notes"].append("Next results date: " + ("not announced on Yahoo. Check the NSE calendar." if results_known else
+                                                     "could not be fetched. Check the NSE calendar yourself."))
+
+    stale = (today - daily.index[-1]).days
+    if stale > 5:
+        res["notes"].append(f"The newest price is {stale} days old. Refresh price data before relying on this.")
+    if m < len(every):
+        res["notes"].append(f"The latest {tf.lower()} bar was unfinished when the prices were downloaded, so it was left out. Once it has closed, "
+                            "press Refresh price data and scan again.")
+    if fam.get("Context") is None:
+        res["notes"].append("Nifty / VIX data was unavailable, so market context is missing from the score.")
+    if coverage < 80:
+        res["notes"].append(f"Only {coverage}% of the score's points could be checked (missing data or short history). Treat the score with caution.")
+    if pd.notna(feats.bb_rank.iloc[a]) and feats.bb_rank.iloc[a] <= .2:
+        res["notes"].append("Bollinger Bands are in a squeeze (narrow versus recent history): a larger move may be building, in either direction.")
+    if geo["inside"]:
+        z = geo["inside"][0]
+        res["notes"].append(f"The entry sits inside a {z[2]} (Rs {z[0]:,.1f} to {z[1]:,.1f}); expect some friction there.")
+    if p["b"] == "ne":
+        res["notes"].append(f"{p['n']} is neutral: this plan applies only if price breaks UPWARD.")
+
+    res["why"] = blocks + waits
+    if blocks:
+        res.update(verdict="NO TRADE", tone="no")
+        return res
+
+    entry = buy_now if buy_now is not None else geo["entry"]
+    res["plan"] = dict(trigger=geo["level"](a), trigger_what=geo["level_what"], entry=entry, max_buy=geo["max_buy"], stop=geo["stop"],
+                       stop_why=geo["stop_why"], cancel=geo["cancel"], cancel_what=geo["cancel_what"], target=geo["target"], target_why=geo["target_why"],
+                       t1=geo["t1"] if geo["t1"] and geo["t1"][0] > entry else None,
+                       rr=(geo["target"] - entry) / (entry - geo["stop"]), risk_pct=(entry - geo["stop"]) / entry * 100,
+                       reward_pct=(geo["target"] - entry) / entry * 100, atr_to_target=(geo["target"] - entry) / geo["atr"],
+                       close=close, state=state, vol_needed=float(1.5 * full.Volume.iloc[max(0, a - 19):a + 1].mean()), hold=hold, unit=unit)
+    check = f"after each {tf.lower()} close" + (" (Friday)" if tf == "Weekly" else "")
+    if state == "waiting":
+        left = ref + valid - a
+        res["timing"] = [f"**When to look:** {check}. The next {left} {unit}{'s' if left != 1 else ''} count, through about **{expires:%a %d %b %Y}**.",
+                         f"**Cancel** if price first closes below Rs {geo['cancel']:,.1f} (under {geo['cancel_what']}), or no close above the "
+                         "trigger arrives by that date."]
+        res["todo"] = [f"A {tf.lower()} **close** above Rs {geo['level'](a):,.1f} (an intraday poke does not count)",
+                       f"Breakout volume of at least **{res['plan']['vol_needed']:,.0f} shares** (about 1.5 x the 20-bar average)",
+                       f"Then buy no higher than Rs {geo['max_buy']:,.1f}. If it opens above that, skip it or wait for a pullback",
+                       "Run Auto analyze again after the breakout bar, so volume and the other checks are judged on it"]
+        slope = geo["level"](a + 1) - geo["level"](a)
+        if abs(slope) >= .05:
+            res["timing"].append(f"The trigger is a sloping line: it {'rises' if slope > 0 else 'falls'} about Rs {abs(slope):,.1f} per {unit}. "
+                                 "Run Auto analyze again for the current level.")
+    else:
+        res["timing"] = [f"**Breakout:** {full.index[b]:%a %d %b %Y} ({a - b} {unit}{'s' if a - b != 1 else ''} before the latest closed bar).",
+                         f"**Time limit:** if neither target nor stop is hit by about **{an_when(full, tf, b, hold):%d %b %Y}** "
+                         f"({hold} {unit}s after the breakout), exit or reassess."]
+    res["timing"].append(f"The target is {res['plan']['atr_to_target']:.1f} ATR away. No one can say when, or whether, it will get there; "
+                         "the history test below shows how long past setups took.")
+    if waits:
+        return done("WAIT" if state != "waiting" else "WAIT: not ready yet", "wait")
+    if state == "waiting":
+        return done("WATCH: waiting for the breakout", "wait")
+    return done("ENTRY CONDITIONS MET", "ok")
+
+
+def an_replay(daily, tf, nifty=None, vix=None, k=5, min_cf=60, cost_pct=.30, now=None, progress=None):
+    """Walk forward through one stock's history. On each bar, detect bullish patterns using only the bars up to then, build the same plan,
+    and follow it: wait for the breakout close, buy the NEXT bar's open (skipped if above the max buy price or below the stop), then exit at
+    the stop, the target or the time limit. If one bar touches both stop and target, the stop is assumed to come first. One open signal per stock
+    at a time. The results-date, weak-volume, over-stretched and pullback rules are not replayed. Returns finished trades (R after costs)."""
+    if now is not None:
+        daily = daily.iloc[:an_completed(daily, now)]
+    full = an_resample(daily, tf)
+    if now is not None:
+        full = full.iloc[:an_completed(full, now)]
+    n = len(full)
+    start = {"Daily": 220, "Weekly": 60, "Monthly": 30}[tf]
+    if n <= start + 2:
+        return []
+    feats = an_features(full, daily, tf, nifty, vix)
+    prm, out, i = AN_TF[tf], [], start
+    o, h, l, c = (full[x].to_numpy(dtype=float) for x in ["Open", "High", "Low", "Close"])
+    k = min(k, 3) if tf == "Monthly" else k
+    while i < n - 1:
+        if progress and i % 50 == 0:
+            progress((i - start) / (n - start))
+        base = max(0, i - 249)
+        d = full.iloc[base:i + 1]
+        found = candles(d, 1, True, False) + [x for x in chart_patterns(d, k) if len(d) - 1 - x["e"] <= 1 + k + 3]
+        found = [x for x in found if x["b"] == "up" and x["cf"] >= min_cf]
+        if not found:
+            i += 1
+            continue
+        p = max(found, key=lambda x: x["cf"])
+        q = dict(p, s=p["s"] + base, e=p["e"] + base, ln=[(a + base, b_, c_ + base, d_, s) for a, b_, c_, d_, s in p["ln"]])
+        geo = an_geometry(full, daily, feats, q, tf, i)
+        if geo is None or geo["fails"]:
+            i += 1
+            continue
+        candle = p["kind"] == "candle"
+        valid, hold = prm["valid_candle" if candle else "valid_chart"], prm["hold_candle" if candle else "hold_chart"]
+        if c[i] > geo["level"](i):  # already above the trigger when first seen: not a fresh breakout
+            i += 1
+            continue
+        score, _, fam, _ = an_score(full, feats, q, geo, i)  # the score as it stood while waiting, like the live report
+        trend = fam["Trend"]
+        state, b = an_confirm(full, geo, i + 1, min(n - 1, i + valid))
+        if state != "triggered" or b + 1 >= n:
+            i = (b if b is not None else i + valid) + 1
+            continue
+        first = b + 1
+        buy = o[first]
+        if buy > geo["max_buy"] or buy <= geo["stop"]:
+            i = first
+            continue
+        exit_at = exit_px = how = None
+        for j in range(first, min(n, first + hold)):
+            if l[j] <= geo["stop"]:
+                exit_at, exit_px, how = j, min(o[j], geo["stop"]), "stop"
+                break
+            if h[j] >= geo["target"]:
+                exit_at, exit_px, how = j, max(o[j], geo["target"]), "target"
+                break
+        if exit_at is None:
+            if first + hold > n:  # still open at the end of the data: not counted
+                break
+            exit_at, exit_px, how = first + hold - 1, c[first + hold - 1], "time"
+        risk = buy - geo["stop"]
+        out.append(dict(signal=full.index[i], entry_date=full.index[first], exit_date=full.index[exit_at], pattern=p["n"], score=score,
+                        trend=trend, how=how, bars=exit_at - first + 1, r=(exit_px - buy - buy * cost_pct / 100) / risk))
+        i = exit_at + 1
+    return out
+
+
+def an_summary(trades):
+    """Results by score band, plus a plain verdict on whether higher scores did better."""
+    def stats(t):
+        r = np.array([x["r"] for x in t], dtype=float)
+        if not len(r):
+            return dict(n=0, win=None, hit=None, avg=None, se=None, bars=None)
+        return dict(n=len(r), win=100 * float((r > 0).mean()), hit=100 * float(np.mean([x["how"] == "target" for x in t])),
+                    avg=float(r.mean()), se=float(r.std(ddof=1) / np.sqrt(len(r))) if len(r) > 1 else None,
+                    bars=float(np.median([x["bars"] for x in t])))
+
+    rows = [dict(band=name, **stats([x for x in trades if lo <= x["score"] < hi])) for name, lo, hi in AN_BANDS]
+    allr = dict(band="All setups", **stats(trades))
+    passed = stats([x for x in trades if x["score"] >= AN_MIN_SCORE and (x["trend"] is None or x["trend"] >= 40)])
+    won = [x["bars"] for x in trades if x["how"] == "target"]
+    high = passed
+    low = stats([x for x in trades if not (x["score"] >= AN_MIN_SCORE and (x["trend"] is None or x["trend"] >= 40))])
+    if high["n"] < 30 or low["n"] < 30:
+        verdict = (f"**Too few trades to judge.** {high['n']} setups passed the score and trend rules and {low['n']} did not; at least 30 of each "
+                   "are needed before a difference means much. More stocks (a bigger universe, tested all together) give a larger sample.")
+    else:
+        diff = high["avg"] - low["avg"]
+        se = float(np.hypot(high["se"], low["se"]))
+        if diff > 2 * se:
+            verdict = f"**In this test, setups that passed did better** than those that failed, by {diff:+.2f}R per trade."
+        elif diff < -2 * se:
+            verdict = f"**In this test, setups that passed did WORSE** ({diff:+.2f}R per trade). Do not rely on the score."
+        else:
+            verdict = (f"**No clear difference** between setups that passed and failed ({diff:+.2f}R per trade, within normal luck). "
+                       "On this data the score has not shown that it picks winners.")
+        if high["avg"] - 2 * high["se"] <= 0:
+            verdict += f" Setups that passed averaged {high['avg']:+.2f}R, which is not clearly above zero."
+    return dict(rows=rows + [allr], passed=dict(band="Passed score + trend rules", **passed), verdict=verdict,
+                days_to_target=float(np.median(won)) if won else None, n_target=len(won))

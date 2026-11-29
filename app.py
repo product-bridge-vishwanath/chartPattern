@@ -3,7 +3,7 @@
 import hashlib
 import json
 import pickle
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -16,7 +16,7 @@ import yfinance as yf
 
 import fundamentals as fm
 from patterns import (ALL_NAMES, BL, CANDLE_NAMES, CARD, CHART_NAMES, EVENTS, FUND, INDICATORS, NO_PANEL, ON_PRICE, PARAMS, REF, TV_DN, TV_UP, VOL_PROFILE,
-                      candles, chart_patterns, expect, indicator, label, settings, vp_spec)
+                      AN_MIN_SCORE, AN_STRONG, an_analyze, an_replay, an_summary, candles, chart_patterns, expect, indicator, label, settings, vp_spec)
 
 DATA = Path("data")
 DATA.mkdir(exist_ok=True)
@@ -431,7 +431,7 @@ def _plot_indicators(fig, v, specs, notes, tf):
     return fixed
 
 
-def draw(sym, tf, p, px, inds=(), scan_tf=None, cfgs=None):
+def draw(sym, tf, p, px, inds=(), scan_tf=None, cfgs=None, plan=None):
     """tf is the timeframe being viewed; scan_tf the one the scan ran on (the pattern's bar numbers refer to it); cfgs holds each indicator's settings."""
     scan_tf, cfgs = scan_tf or tf, cfgs or {}
     df = tf_df(px[sym], tf)
@@ -479,6 +479,14 @@ def draw(sym, tf, p, px, inds=(), scan_tf=None, cfgs=None):
         if p["tg"]:
             fig.add_hline(y=p["tg"], line_dash="dot", line_color=col, annotation_text=f"Target {p['tg']:.0f}", row=1, col=1)
     fixed = _plot_indicators(fig, full, specs, notes, tf)
+    if plan:  # Auto analyze's levels. The target label sits under its line so it does not cover the pattern's own target label.
+        levels_ = [("trigger", "Auto trigger", "#2a6fdb", "dash", "top right"), ("target", "Auto target", "#13805a", "solid", "bottom right"),
+                   ("stop", "Auto stop (after buying)", "#c43d2f", "solid", "bottom right")]
+        if plan["state"] == "waiting":
+            levels_.append(("cancel", "Auto cancel (before buying)", "#777777", "dot", "bottom right"))
+        for key_, lab_, colr, dash, pos in levels_:
+            fig.add_hline(y=plan[key_], line=dict(color=colr, width=1.6, dash=dash), annotation_text=f"{lab_} {plan[key_]:,.1f}",
+                          annotation_position=pos, annotation_font=dict(color=colr, size=11), row=1, col=1)
     letters = "".join(c_ for c_, (nm_, _) in fm.EV.items() if nm_ in settings(EVENTS, cfgs.get(EVENTS))["show"])  # badge types the user left on
     if EVENTS in inds and letters and src("events") is not None:  # E / D / S badges along the bottom of the price panel, on a hidden 0-1 y-axis overlaid on it
         badges = fm.event_traces(full.index, got["events"], letters)
@@ -629,6 +637,203 @@ def indicator_controls():
                     n3.button("▼", key=f"dn_{nm}", on_click=_mv_ind, args=(nm, 1), disabled=i == len(panels) - 1, use_container_width=True)
                 n4.button("✕", key=f"rm_{nm}", on_click=_rm_ind, args=(nm,), use_container_width=True)
             st.button("Clear all", on_click=_rm_ind)
+        st.button("🔎 Auto analyze this stock", on_click=_analyze_click, use_container_width=True)  # no help tooltip: it covered the buttons above
+        st.caption("Auto analyze checks the indicators for this signal, whether or not they are on the chart, and gives an entry, stop and target "
+                   "only if the rules allow one.")
+
+
+# ---------------- auto analyze ----------------
+def _now_ist():
+    return pd.Timestamp(datetime.now(timezone(timedelta(hours=5, minutes=30))).replace(tzinfo=None))
+
+
+def _naive(d):
+    return d.tz_localize(None) if d.index.tz is not None else d
+
+
+def _ref_daily(ticker):
+    d = load_ref(ticker)
+    return None if d is None else d.Close
+
+
+def _analyze_click():
+    st.session_state["analyze"] = st.session_state.get("sel")
+
+
+def _close_analysis():
+    st.session_state.pop("analyze", None)
+
+
+def _prices_time(symbols):
+    """When the scan's prices were downloaded, in Indian time: the save time of load_prices' cache file (it is reused all day)."""
+    key = hashlib.md5(",".join(symbols).encode()).hexdigest()[:10]
+    files = sorted(DATA.glob(f"px_{key}_*.pkl"), key=lambda f: f.stat().st_mtime)
+    if not files:
+        return None
+    return pd.Timestamp(datetime.fromtimestamp(files[-1].stat().st_mtime, timezone(timedelta(hours=5, minutes=30))).replace(tzinfo=None))
+
+
+def run_analysis(sym, scan_tf, p, px):
+    """Gather what the report needs (price history, Nifty, VIX, results date) and analyse this one signal."""
+    d, now = _naive(px[sym]), _now_ist()
+    sdf = tf_df(d, scan_tf)  # the same frame the scan ran on; the pattern's bar numbers refer to it
+    nxt, known = None, False
+    try:
+        earn = fund_events(sym)["earn"]
+        known = len(earn) > 0
+        ahead = earn.index[earn.index >= now.normalize()]
+        nxt = ahead.min() if len(ahead) else None
+    except Exception:
+        pass
+    return an_analyze(d, scan_tf, p, sdf.index[0], len(sdf), now, _ref_daily("^NSEI"), _ref_daily("^INDIAVIX"), nxt, known,
+                      st.session_state.get("px_time"))
+
+
+def show_analysis(sym, res, px):
+    with st.container(border=True):
+        h1, h2 = st.columns([6, 1])
+        asof = "" if res["asof"] is None else f" · last closed bar {res['asof']:%d %b %Y}"
+        h1.markdown(f"#### Auto analysis · {sym} · {res['tf']} · {res['pattern']}")
+        h2.button("Close", on_click=_close_analysis, key="an_close", use_container_width=True)
+        box_ = {"ok": st.success, "wait": st.warning, "no": st.error}[res["tone"]]
+        box_("**" + res["verdict"] + "**" + ("\n\n" + "\n".join(f"- {x}" for x in res["why"]) if res["why"] else ""))
+        st.caption(f"A rule-based reading of past prices{asof}. It is not a prediction or investment advice.")
+
+        if res["score"] is not None:
+            s = res["score"]
+            grade = "strong agreement" if s >= AN_STRONG else "moderate agreement" if s >= AN_MIN_SCORE else "weak agreement"
+            cols = st.columns(6)
+            cols[0].metric("Setup score", f"{s} / 100", help=f"How many weighted confirmations agree. NOT the chance of winning. {AN_MIN_SCORE}+ is needed, "
+                           f"{AN_STRONG}+ is strong. A hard rule can still say no at any score.")
+            for col_, (fam, v) in zip(cols[1:], res["families"].items()):
+                col_.metric(fam, "—" if v is None else f"{v:.0f}%")
+            st.caption(f"{grade.capitalize()} · {res['coverage']}% of the score's points could be checked · the score is not a win probability; "
+                       "use the history test below to see how it has done.")
+
+        q = res["plan"]
+        if q:
+            ready = res["verdict"] == "ENTRY CONDITIONS MET"
+            c1, c2, c3, c4, c5 = st.columns(5)
+            if q["state"] == "waiting":
+                c1.metric("Buy only after a close above", f"Rs {q['trigger']:,.1f}")
+            else:
+                c1.metric("Latest close" if ready else "Reference entry", f"Rs {q['entry']:,.1f}")
+            c2.metric("Highest buy price", f"Rs {q['max_buy']:,.1f}")
+            c3.metric("Stop-loss (after buying)", f"Rs {q['stop']:,.1f}")
+            c4.metric("Target", f"Rs {q['target']:,.1f}")
+            c5.metric("Reward : risk", f"{q['rr']:.1f} : 1")
+            lines = [f"**Trigger:** Rs {q['trigger']:,.1f}, {q['trigger_what']}.",
+                     f"**Stop:** {q['stop_why']}. From an entry of Rs {q['entry']:,.1f}, that risks {q['risk_pct']:.1f}%.",
+                     f"**Target:** {q['target_why']} (+{q['reward_pct']:.1f}%)."]
+            if q["t1"]:
+                lines.append(f"**First obstacle:** Rs {q['t1'][0]:,.1f} ({q['t1'][1]}). Consider booking part of the position there.")
+            lines.append(f"**Highest buy price:** above Rs {q['max_buy']:,.1f} the trade is being chased, or pays less than 2:1.")
+            if q["state"] == "waiting" and q["close"] <= q["stop"]:
+                st.info(f"The latest close (Rs {q['close']:,.1f}) is below the stop-loss. That is expected: the stop applies only after you buy, "
+                        f"near Rs {q['entry']:,.1f}. Until then, the level that cancels the idea is Rs {q['cancel']:,.1f}.")
+            st.markdown("\n".join(f"- {x}" for x in lines))
+
+            if res["todo"]:
+                st.markdown("**What must happen before entry**\n" + "\n".join(f"- [ ] {x}" for x in res["todo"]))
+            elif ready:
+                st.markdown("**If you take it**\n"
+                            f"- Buy no higher than Rs {q['max_buy']:,.1f}; if it opens above that, skip it\n"
+                            f"- Set the stop at Rs {q['stop']:,.1f} when you buy, and never move it further away")
+        if res["timing"]:
+            st.markdown("**Timing**\n" + "\n".join(f"- {x}" for x in res["timing"]))
+
+        if q:
+            st.markdown("**Position size** (your cheatsheet's formula)")
+            k1, k2, k3 = st.columns([1, 1, 2])
+            for key_, dflt in (("an_capital", 500000.0), ("an_risk", 1.0)):  # re-assigned each run so the typed value survives reruns
+                st.session_state[key_] = st.session_state.get(key_, dflt)
+            capital = k1.number_input("Capital (Rs)", 0.0, step=50000.0, key="an_capital", format="%.0f")
+            risk = k2.number_input("Risk per trade (%)", 0.1, 5.0, step=0.1, key="an_risk", format="%.1f")
+            per = q["entry"] - q["stop"]
+            qty = int(min(capital * risk / 100 / per, capital / q["entry"]))
+            k3.markdown(f"**{qty:,} shares** · position Rs {qty * q['entry']:,.0f} · loss if stopped about Rs {qty * per:,.0f}, before costs. "
+                        "A gap down can make the loss bigger.")
+
+        for note in res["notes"]:
+            st.caption("• " + note)
+
+        if res["items"]:
+            with st.expander("Score breakdown: every check and its points"):
+                mark = lambda v: "— not judged" if v is None else "✅ yes" if v >= .999 else "❌ no" if v <= .001 else "◐ partly"
+                st.dataframe(pd.DataFrame([{"Family": i["family"], "Check": i["text"], "Result": mark(i["value"]),
+                                            "Points": "—" if i["value"] is None else f"{i['points'] * i['value']:g} of {i['points']}"} for i in res["items"]]),
+                             hide_index=True, use_container_width=True)
+                st.caption("Also used outside the score: ATR (stop distance), Support / Resistance, volume profile, Fibonacci and the 52-week high "
+                           "(trigger, target, obstacles), 20 EMA (over-stretched check), Bollinger squeeze (note) and the results date (wait rule). "
+                           "Standard indicator settings are used, not your chart's custom ones.")
+        with st.expander("Company fundamentals (for your judgement, not part of the score)"):
+            info = events = None
+            try:
+                info = fund_info(sym)
+            except Exception:
+                pass
+            try:
+                events = fund_events(sym)
+            except Exception:
+                pass
+            card = fm.stats_rows(info, events, float(px[sym].Close.iloc[-1]))
+            if card:
+                st.markdown("\n".join(f"- {name}: **{value}**" for name, value in card))
+            else:
+                st.write("Yahoo returned no fundamentals for this stock.")
+        _history_test(sym, res["tf"], px)
+
+
+def _history_test(sym, tf, px):
+    """Replay the same rules over past data, so the score can be judged by results instead of taken on trust."""
+    with st.expander("Have these rules worked before? Run the history test"):
+        st.caption("Walks through past prices one bar at a time, using only what was known then: same patterns (bullish, confidence 60+, medium "
+                   "sensitivity), score, trigger, stop and target. Buys the next bar's open after the breakout close.")
+        for key_, dflt in (("an_scope", "This stock"), ("an_cost", 0.30)):
+            st.session_state[key_] = st.session_state.get(key_, dflt)
+        c1, c2 = st.columns([3, 1])
+        every = f"All {len(px)} scanned stocks (better sample, slow)"
+        if st.session_state["an_scope"] != "This stock":
+            st.session_state["an_scope"] = every
+        scope = c1.radio("Test on", ["This stock", every], key="an_scope", horizontal=True)
+        cost = c2.number_input("Round-trip costs + slippage (%)", 0.0, 2.0, step=0.05, key="an_cost", format="%.2f")
+        names = [sym] if scope == "This stock" else list(px)
+        if len(names) > 1:
+            st.caption(f"Roughly {max(1, round(len(names) * (5 if tf == 'Daily' else 1) / 60))} minute(s) or more, depending on your computer. "
+                       "Changing anything on the page while it runs stops it.")
+        stamp = (tuple(names), tf, cost, str(max(px[s].index[-1] for s in names).date()))
+        if st.button("Run history test", key="an_run"):
+            bar, trades, failed = st.progress(0.0, "Replaying..."), [], 0
+            nifty, vix = _ref_daily("^NSEI"), _ref_daily("^INDIAVIX")
+            for j, s in enumerate(names):
+                try:
+                    trades += an_replay(_naive(px[s]), tf, nifty, vix, cost_pct=cost, now=st.session_state.get("px_time") or _now_ist(),
+                                        progress=lambda f_, j=j, s=s: bar.progress(min(1.0, (j + f_) / len(names)), f"Replaying {s}..."))
+                except Exception:
+                    failed += 1
+            bar.empty()
+            st.session_state["replay"] = dict(stamp=stamp, summary=an_summary(trades), failed=failed, no_market=nifty is None or vix is None)
+        got = st.session_state.get("replay")
+        if not got or got["stamp"] != stamp:
+            return
+        out = got["summary"]
+        fmt_ = lambda v, f_: "—" if v is None else f_.format(v)
+        st.dataframe(pd.DataFrame([{"Setups": r["band"] if r["band"].startswith(("All", "Passed")) else f"Score {r['band']}", "Trades": r["n"],
+                                    "Made money": fmt_(r["win"], "{:.0f}%"), "Hit target": fmt_(r["hit"], "{:.0f}%"),
+                                    "Average result": fmt_(r["avg"], "{:+.2f}R"),
+                                    "Likely range of the average": "too few trades" if r["n"] < 10 else f"{r['avg'] - 2 * r['se']:+.2f}R to {r['avg'] + 2 * r['se']:+.2f}R",
+                                    "Median bars held": fmt_(r["bars"], "{:.0f}")} for r in out["rows"] + [out["passed"]]]),
+                     hide_index=True, use_container_width=True)
+        st.markdown(out["verdict"])
+        if out["days_to_target"] is not None:
+            st.markdown(f"Trades that **did** reach their target took a median of **{out['days_to_target']:.0f} {'trading days' if tf == 'Daily' else tf.lower()[:-2] + 's'}** "
+                        f"({out['n_target']} trades). Many others never reached it.")
+        st.caption("1R = the amount risked on a trade: +2R made twice the risk, -1R lost it. Limits: about 5 years of data; today's index members only "
+                   "(stocks that dropped out are missing, which flatters results); overlapping market moves make trades less independent than the range "
+                   "assumes; the results-date, weak-volume and over-stretched wait rules are not replayed. Past results do not promise future ones. "
+                   "Do not keep changing weights until this table looks good: that only fits the past."
+                   + (" Nifty / VIX data was missing in this run." if got["no_market"] else "")
+                   + (f" {got['failed']} stock(s) could not be replayed." if got["failed"] else ""))
 
 
 # ---------------- sidebar ----------------
@@ -668,9 +873,12 @@ if sb.button("Refresh price data", use_container_width=True):
 st.title("Nifty Pattern Scanner")
 if go_:
     px = load_prices(tuple(syms))
+    st.session_state["px_time"] = _prices_time(tuple(syms))
     st.session_state.update(rows=scan(syms, sector, px, tf, dict(k=k, rec=rec, cf=cf, ctx=ctx, vol=vol, liq=liq, bias=bias, types=types, pats=set(pats))),
                             tf=tf, px=px)
     st.session_state.pop("sel", None)  # a new scan puts the chart back on the scan timeframe
+    st.session_state.pop("analyze", None)
+    st.session_state.pop("replay", None)
 rows = st.session_state.get("rows")
 if rows is None:
     st.info("Pick your settings in the sidebar and press Run scan.")
@@ -689,9 +897,18 @@ if ev.selection.rows:
     sel = (ev.selection.rows[0], r["Symbol"], r["Pattern"], scan_tf)
     if st.session_state.get("sel") != sel:  # a different signal opens on the timeframe it was found on
         st.session_state["sel"], st.session_state["view_tf"] = sel, scan_tf
-    indicator_controls()    
+    indicator_controls()
+    plan = None
+    if st.session_state.get("analyze") == sel:  # only for the signal it was asked for; picking another row closes it
+        try:
+            with st.spinner("Analyzing..."):
+                result = run_analysis(r["Symbol"], scan_tf, r["_p"], px)
+            show_analysis(r["Symbol"], result, px)
+            plan = result["plan"]
+        except Exception as ex:
+            st.error(f"Auto analyze could not finish for {r['Symbol']}: {ex}")
     st.radio("Chart timeframe", TFS, key="view_tf", horizontal=True, format_func=lambda t: f"{t} (scanned)" if t == scan_tf else t,
              help="Switch the chart between Daily, Weekly and Monthly. Nothing is rescanned; the signal list stays as it is.")
     shown = [x for x in st.session_state.get("inds", []) if x not in st.session_state.get("hidden", set())]  # hidden ones are not drawn or fetched
-    draw(r["Symbol"], st.session_state["view_tf"], r["_p"], px, shown, scan_tf, st.session_state.get("ind_cfg", {}))
+    draw(r["Symbol"], st.session_state["view_tf"], r["_p"], px, shown, scan_tf, st.session_state.get("ind_cfg", {}), plan)
     st.write(f"**{r['Bias']}** · {r['Expect']}. Signals are for review, not predictions.")
