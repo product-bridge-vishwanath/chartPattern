@@ -90,8 +90,9 @@ def scaled(plan, f):
 
 
 # ---------------------------------------------------------------- watchlist
-def snapshot(sym, name, res, note=""):
-    """A frozen watchlist item from Auto analyze's result. Needs res['plan'] (a plan exists)."""
+def snapshot(sym, name, res, note="", now=None, scan=None):
+    """A frozen watchlist item from Auto analyze's result. Needs res['plan'] (a plan exists).
+    now = Indian time of adding it; scan = the scan_summary() dict of the scan it came from (when the scan ran, when its prices were downloaded)."""
     q = res["plan"]
     if any(q.get(k) is None for k in ("slope", "valid", "ref_date")):  # an analysis made by an older patterns.py, kept in the session since
         raise ValueError("This analysis was made before the app was updated and lacks fields the watchlist needs. Run the scan again, then add it.")
@@ -101,7 +102,11 @@ def snapshot(sym, name, res, note=""):
     for k in PRICE_KEYS:
         if plan.get(k) is not None:
             plan[k] = float(plan[k])
-    return dict(id=new_id(), symbol=sym, name=name, tf=res["tf"], pattern=res["pattern"], saved=str(pd.Timestamp.now().date()),
+    now = pd.Timestamp(now) if now is not None else pd.Timestamp.now()
+    scan = scan or {}
+    stamp = lambda t: None if t is None else f"{pd.Timestamp(t):%Y-%m-%d %H:%M}"
+    return dict(id=new_id(), symbol=sym, name=name, tf=res["tf"], pattern=res["pattern"], saved=str(now.date()), added_at=stamp(now),
+                scan_at=stamp(scan.get("scan_at")), data_fetched=stamp(scan.get("fetched")),
                 asof=_d(res["asof"]), ref_close=float(q["close"]), score=res["score"], verdict=res["verdict"], plan=plan, status="active", note=note)
 
 
@@ -184,7 +189,7 @@ def watch_status(item, full):
 
 
 # ---------------------------------------------------------------- journal
-def new_trade(watch, full, entry_date, entry_price, qty, stop, capital, risk_pct, order_type, charges=0.0, notes=""):
+def new_trade(watch, full, entry_date, entry_price, qty, stop, capital, risk_pct, order_type, charges=0.0, notes="", logged_at=None):
     """A journal trade from what you actually did, linked to the watchlist plan it came from. full = completed bars of the plan's timeframe
     (used to put the plan on today's price basis and to check that you bought after a breakout close)."""
     p0 = watch["plan"]
@@ -197,6 +202,8 @@ def new_trade(watch, full, entry_date, entry_price, qty, stop, capital, risk_pct
     return dict(id=new_id(), watch_id=watch["id"], symbol=watch["symbol"], name=watch.get("name"), tf=watch["tf"], pattern=watch["pattern"], score=watch.get("score"),
                 plan=p, entry_date=_d(entry_date), entry_price=float(entry_price), qty=int(qty), stop=float(stop), stop_set=float(stop),
                 capital=float(capital), risk_pct=float(risk_pct), order_type=order_type, charges=float(charges or 0), notes=notes,
+                plan_asof=watch.get("asof"), watched_at=watch.get("added_at") or watch.get("saved"), plan_fetched=watch.get("data_fetched"),
+                logged_at=None if logged_at is None else f"{pd.Timestamp(logged_at):%Y-%m-%d %H:%M}",
                 bought_after_close=bool(after), exits=[], status="open", adj_ref_date=_d(full.index[-1]), adj_ref_close=float(full.Close.iloc[-1]))
 
 

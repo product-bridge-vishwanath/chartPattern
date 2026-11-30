@@ -13,6 +13,7 @@ from datetime import datetime, timedelta, timezone
 import pandas as pd
 import streamlit as st
 
+import datainfo as di
 import exits
 import store as sto
 import tracker as tr
@@ -172,7 +173,7 @@ def watch_button(sym, res, sel, keep, tk=""):
                  help="Saves this plan as it stands now. The Watchlist view and the banner then tell you when it triggers, runs away, fails or expires."):
         try:
             name = (st.session_state.get("names") or {}).get(sym) or sym
-            _upsert("watch", tr.snapshot(sym, name, res))
+            _upsert("watch", tr.snapshot(sym, name, res, now=now_ist(), scan=st.session_state.get("scan_info")))
             st.success("Added. Open the Watchlist view to see it. Its status is checked each time you open the app.")
         except (sto.StoreError, ValueError) as ex:
             st.error(str(ex))
@@ -298,7 +299,7 @@ def _bought_form(w, ev):
         try:
             d = ev["frames"][w["symbol"]]
             full = tr.prepare(d, w["tf"], ev["as_of"])
-            _upsert("trade", tr.new_trade(w, full, pd.Timestamp(day), price, qty, stop, cap, rk, order, chg, note))
+            _upsert("trade", tr.new_trade(w, full, pd.Timestamp(day), price, qty, stop, cap, rk, order, chg, note, logged_at=now_ist()))
             _upsert("watch", dict(w, status="bought"))
             st.session_state["_tr_sizing"] = dict(capital=float(cap), risk_pct=float(rk))
             get_store().set_setting("sizing", st.session_state["_tr_sizing"])
@@ -330,6 +331,7 @@ def watchlist_view():
         with st.container(border=True):
             st.markdown(f"**{w['symbol']}** {STATUS_ICON.get(s['status'], '') if s else ''} · {w['tf']} · {w['pattern']} · score {w['score']} · saved {w['saved']}"
                         + (f" · {w['name']}" if w.get("name") and w["name"] != w["symbol"] else ""))
+            st.caption(di.provenance(w))  # when it was added and which data the plan was drawn from
             if s is None:
                 st.info("Not checked yet.")
                 continue
@@ -384,6 +386,8 @@ def _open_card(t, s):
     with st.container(border=True):
         st.markdown(f"**{t['symbol']}** · {t['tf']} · {t['pattern']} · score {t['score']} · bought {t['entry_date']} at Rs {t['entry_price']:,.2f} · "
                     f"{r['q_left']} of {t['qty']} shares open · stop order type: {t.get('order_type') or '-'}")
+        if di.trade_provenance(t):
+            st.caption(di.trade_provenance(t))
         if s:
             (st.warning if s.get("alert") else st.info)(s["lines"][0] if s["lines"] else "")
             if len(s["lines"]) > 1:
@@ -455,7 +459,7 @@ def journal_view():
             rows = []
             for t in sorted(closed, key=lambda x: max(e["date"] for e in x["exits"]) if x["exits"] else "", reverse=True):
                 r, dev = tr.result(t), tr.checks(t)
-                rows.append({"Stock": t["symbol"], "Pattern": t["pattern"], "Score": t["score"], "Bought": t["entry_date"],
+                rows.append({"Stock": t["symbol"], "Pattern": t["pattern"], "Score": t["score"], "Bought": t["entry_date"], "Plan data up to": t.get("plan_asof"), "On watchlist since": t.get("watched_at"),
                              "Sold": max(e["date"] for e in t["exits"]), "Days": r["days"], "Shares": t["qty"], "Entry": t["entry_price"],
                              "R": round(r["r"], 2) if r["r"] is not None else None, "Profit / loss (Rs)": round(r["pnl"]),
                              "Plan followed": "Yes" if not dev else "No: " + "; ".join(a for a, _ in dev), "Stop order": t.get("order_type"), "Note": t.get("notes", "")})

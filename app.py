@@ -16,6 +16,7 @@ import streamlit as st
 import streamlit.components.v1 as components
 import yfinance as yf
 
+import datainfo
 import exits
 import fundamentals as fm
 import news as nw
@@ -64,10 +65,20 @@ def load_universe(name):
     return pd.read_csv(f)
 
 
+def _px_file(symbols):
+    """Today's saved-prices file for this list of stocks (the one load_prices reuses)."""
+    return DATA / f"px_{hashlib.md5(','.join(symbols).encode()).hexdigest()[:10]}_{date.today()}.pkl"
+
+
+def _px_fetched(symbols):
+    """When today's saved prices for this list were downloaded (Indian time), or None if there are none yet."""
+    f = _px_file(symbols)
+    return pd.Timestamp(datetime.fromtimestamp(f.stat().st_mtime, timezone(timedelta(hours=5, minutes=30))).replace(tzinfo=None)) if f.exists() else None
+
+
 @st.cache_resource(ttl=3600, show_spinner="Downloading price history (first run takes a few minutes)...")
 def load_prices(symbols: tuple):
-    key = hashlib.md5(",".join(symbols).encode()).hexdigest()[:10]
-    f = DATA / f"px_{key}_{date.today()}.pkl"
+    f = _px_file(symbols)
     if f.exists():
         return pickle.loads(f.read_bytes())
     out = {}
@@ -798,6 +809,8 @@ def show_analysis(sym, res, px, sel, tk=""):
     """tk: suffix for this tab's widget keys, so several patterns can each show the same toggles."""
     with st.container():
         asof = "" if res["asof"] is None else f" · last closed bar {res['asof']:%d %b %Y}"
+        if st.session_state.get("px_time") is not None:
+            asof += f" · prices downloaded {datainfo.short(st.session_state['px_time'])}"
         st.markdown(f"#### {sym} · {res['tf']} · {res['pattern']}")
         box_ = {"ok": st.success, "wait": st.warning, "no": st.error}[res["tone"]]
         box_("**" + res["verdict"] + "**" + ("\n\n" + "\n".join(f"- {x}" for x in res["why"]) if res["why"] else ""))
@@ -1098,17 +1111,25 @@ if sb.button("Refresh price data", use_container_width=True):
     load_prices.clear()
     for f in DATA.glob("px_*.pkl"):
         f.unlink()
+if syms:  # which prices the next scan will use, and how old they are
+    pre_ = datainfo.pre_scan(_px_fetched(tuple(syms)), _now_ist())
+    for line_ in pre_["lines"]:
+        sb.caption(line_)
+    for w_ in pre_["warnings"]:
+        sb.warning(w_)
 tui.exit_sidebar(sb)
 
 # ---------------- main ----------------
 st.title("Nifty Pattern Scanner")
 page = tui.view_switch()  # Scanner / Watchlist / Journal
 if go_:
+    scan_at = _now_ist()
     px = load_prices(tuple(syms))
     st.session_state["px_time"] = _prices_time(tuple(syms))
     st.session_state.update(rows=scan(syms, sector, px, tf, dict(k=k, rec=rec, cf=cf, ctx=ctx, vol=vol, liq=liq, bias=bias, types=types, pats=set(pats))),
                             tf=tf, px=px, names=names)
     analyze_all(st.session_state["rows"], tf, px)
+    st.session_state["scan_info"] = datainfo.scan_summary(px, tf, st.session_state["px_time"], scan_at, uni)  # what this scan ran on (shown under the title)
     st.session_state.pop("sel", None)  # a new scan puts the chart back on the scan timeframe
     st.session_state.pop("aa_open", None)
     st.session_state.pop("replay", None)
@@ -1124,6 +1145,12 @@ if rows is None:
     st.info("Pick your settings in the sidebar and press Run scan.")
     st.stop()
 px = st.session_state["px"]
+info_ = st.session_state.get("scan_info")
+if info_:  # which data this scan used: when it ran, when the prices were downloaded, which bars the analysis could see
+    for line_ in datainfo.describe(info_):
+        st.caption(line_)
+    for w_ in datainfo.stale_notes(info_.get("fetched"), _now_ist()):
+        st.warning(w_)
 if not rows:
     st.caption(f"0 signals from {len(px)} stocks · {st.session_state['tf']}")
     st.warning("No patterns match. Try a longer window, lower confidence, or higher sensitivity.")
