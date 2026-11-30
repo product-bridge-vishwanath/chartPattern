@@ -168,7 +168,7 @@ def scan(syms, sector, px, tf, c):
         for p in ps:
             if p["n"] in c["pats"] and BL[p["b"]] in c["bias"] and p["cf"] >= c["cf"]:
                 ago = n - 1 - p["e"]
-                rows.append(dict(Symbol=s, Sector=sector.get(s, ""), Price=round(float(df.Close.iloc[-1]), 1), Pattern=p["n"],
+                rows.append(dict(Symbol=s, Sector=sector.get(s, ""), Price=round(float(df.Close.iloc[-1]), 2), Pattern=p["n"],
                                  Type="Candle" if p["kind"] == "candle" else "Chart", Bias=BL[p["b"]], Confidence=p["cf"],
                                  Seen="forming" if p["kind"] == "chart" and p["s"] != p["e"] else ("latest bar" if ago == 0 else f"{ago} bars ago"),
                                  Expect=expect(p), _p=p))
@@ -1131,15 +1131,22 @@ if not rows:
 groups = group_rows(rows)  # one row per stock; its other patterns are picked under the table
 st.caption(f"{len(groups)} stocks with signals ({len(rows)} patterns) from {len(px)} scanned · {st.session_state['tf']} · select a row to see the chart")
 view = pd.DataFrame([{k_: v_ for k_, v_ in g.items() if not k_.startswith("_")} for g in groups])
-if "Setup score" in view:  # right after Confidence
-    cols_ = [c_ for c_ in view.columns if c_ != "Setup score"]
-    cols_.insert(cols_.index("Confidence") + 1, "Setup score")
+if "Setup score" in view:  # two columns right after Confidence: the score, then T / NT (setup_value() packs both into one number)
+    packed_ = view["Setup score"]
+    view["Trade"] = packed_.apply(lambda v_: "T" if v_ == v_ and v_ % 1 else "NT")  # no score (analysis stopped before scoring) counts as NT
+    view["Setup score"] = packed_.apply(lambda v_: v_ if v_ != v_ else float(int(v_)))
+    cols_ = [c_ for c_ in view.columns if c_ not in ("Setup score", "Trade")]
+    cols_[cols_.index("Confidence") + 1:cols_.index("Confidence") + 1] = ["Setup score", "Trade"]
     view = view[cols_]
-ev = st.dataframe(view.style.format({"Setup score": _setup_text}, na_rep="—; NT") if "Setup score" in view else view, hide_index=True, use_container_width=True, on_select="rerun", selection_mode="single-row",
-                  column_config={"Confidence": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d%%"),
+ev = st.dataframe(view, hide_index=True, use_container_width=True, on_select="rerun", selection_mode="single-row",
+                  column_config={"Price": st.column_config.NumberColumn(format="%.2f"),
+                                 "Confidence": st.column_config.ProgressColumn(min_value=0, max_value=100, format="%d%%"),
                                  "Setup score": st.column_config.NumberColumn(
-                                     help="Auto analysis score out of 100, then T = a trade plan exists (entry, stop, target; it may still be waiting "
-                                          "for its breakout) or NT = no trade. Select a row for the full analysis.")})
+                                     format="%d", help="Auto analysis score out of 100: how many weighted confirmations agree. Not the chance of winning. "
+                                                       "Blank when the analysis stopped before scoring (for example a bearish pattern). Select a row for the full analysis."),
+                                 "Trade": st.column_config.TextColumn(
+                                     help="T = a trade plan exists (entry, stop, target; it may still be waiting for its breakout). "
+                                          "NT = no trade: a rule ruled it out.")})
 if ev.selection.rows:
     g = groups[ev.selection.rows[0]]
     mem = g["_members"]

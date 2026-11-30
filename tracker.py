@@ -93,6 +93,8 @@ def scaled(plan, f):
 def snapshot(sym, name, res, note=""):
     """A frozen watchlist item from Auto analyze's result. Needs res['plan'] (a plan exists)."""
     q = res["plan"]
+    if any(q.get(k) is None for k in ("slope", "valid", "ref_date")):  # an analysis made by an older patterns.py, kept in the session since
+        raise ValueError("This analysis was made before the app was updated and lacks fields the watchlist needs. Run the scan again, then add it.")
     plan = {k: q.get(k) for k in PLAN_KEYS}
     plan["t1"] = [float(q["t1"][0]), q["t1"][1]] if q.get("t1") else None
     plan["ref_date"], plan["breakout_date"] = _d(q.get("ref_date")), _d(q.get("breakout_date"))
@@ -107,6 +109,10 @@ def watch_status(item, full):
     """Where a watchlist item stands on the bars that have closed (full = completed bars of the item's timeframe).
     Returns dict(status, tone, headline, lines, alert, ...). status: waiting, buy, ran_past, slipped, cancelled, expired, stopped, target, late, nodata."""
     p = item["plan"]
+    gone = [k for k in ("slope", "valid", "ref_date", "hold", "trigger", "max_buy", "stop", "cancel", "target") if p.get(k) is None]
+    if gone:  # saved from an analysis made before the update: it cannot be followed, and guessing the missing values would be misleading
+        return dict(status="outdated", tone="no", alert=False, headline="Saved before the tracking update: cannot be checked",
+                    lines=["This item is missing " + ", ".join(gone) + ". Remove it, run the scan again, and add it afresh."])
     n = len(full)
     pos = full.index.searchsorted(pd.Timestamp(item["asof"]), side="right") - 1 if n else -1
     if pos < 0:

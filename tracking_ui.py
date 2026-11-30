@@ -20,7 +20,7 @@ import tracker as tr
 VIEWS = ["Scanner", "Watchlist", "Journal"]
 COST_PCT = .30  # round-trip trading cost assumed in the breakeven level, same default as the history test
 TONE = {"ok": st.success, "wait": st.warning, "no": st.error, "info": st.info}
-STATUS_ICON = {"buy": "🟢", "waiting": "⚪", "ran_past": "🟠", "slipped": "🟠", "cancelled": "🔴", "expired": "🔴", "stopped": "🔴", "target": "🔴", "late": "🔴"}
+STATUS_ICON = {"buy": "🟢", "waiting": "⚪", "ran_past": "🟠", "slipped": "🟠", "cancelled": "🔴", "expired": "🔴", "stopped": "🔴", "target": "🔴", "late": "🔴", "outdated": "⚠️"}
 OTHER_ORDER = "Other / none yet"
 
 
@@ -174,7 +174,7 @@ def watch_button(sym, res, sel, keep, tk=""):
             name = (st.session_state.get("names") or {}).get(sym) or sym
             _upsert("watch", tr.snapshot(sym, name, res))
             st.success("Added. Open the Watchlist view to see it. Its status is checked each time you open the app.")
-        except sto.StoreError as ex:
+        except (sto.StoreError, ValueError) as ex:
             st.error(str(ex))
 
 
@@ -324,7 +324,7 @@ def watchlist_view():
     top[1].button("Check again", on_click=_recheck, use_container_width=True)
     if ev["err"]:
         st.error(ev["err"])
-    rank = {"buy": 0, "ran_past": 1, "slipped": 1, "stopped": 2, "target": 2, "late": 2, "cancelled": 2, "expired": 2, "waiting": 3}
+    rank = {"buy": 0, "ran_past": 1, "slipped": 1, "stopped": 2, "target": 2, "late": 2, "cancelled": 2, "expired": 2, "outdated": 2, "waiting": 3}
     for w in sorted(items, key=lambda x: (rank.get(ev["watch"].get(x["id"], {}).get("status"), 4), x["symbol"])):
         s = ev["watch"].get(w["id"])
         with st.container(border=True):
@@ -350,7 +350,7 @@ def watchlist_view():
                     st.rerun()
                 except sto.StoreError as ex:
                     st.error(str(ex))
-            if s["status"] not in ("nodata", "error"):  # allowed in every state: you may have bought days ago and only now log it
+            if s["status"] not in ("nodata", "error", "outdated"):  # allowed in every state: you may have bought days ago and only now log it
                 with st.expander("I bought this"):
                     if ev["frames"] and w["symbol"] in ev["frames"]:
                         _bought_form(w, ev)
