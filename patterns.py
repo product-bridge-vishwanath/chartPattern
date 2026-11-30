@@ -1053,7 +1053,7 @@ def an_analyze(daily, tf, p, sdf_start, sdf_len, now, nifty=None, vix=None, next
     full = every.iloc[:m]
     q = dict(p, s=p["s"] + shift, e=p["e"] + shift, ln=[(a + shift, b, c + shift, d_, s) for a, b, c, d_, s in p["ln"]])
     det = shift + sdf_len - 1  # the bar the scan saw the pattern on
-    res = dict(verdict="NO TRADE", tone="no", why=[], notes=[], score=None, items=[], families={}, coverage=0, plan=None, timing=[], todo=[],
+    res = dict(verdict="NO TRADE", tone="no", why=[], notes=[], score=None, items=[], families={}, coverage=0, plan=None, rr=None, timing=[], todo=[],
                asof=full.index[-1] if m else None, tf=tf, pattern=p["n"])
 
     def done(verdict, tone, *why):
@@ -1076,6 +1076,7 @@ def an_analyze(daily, tf, p, sdf_start, sdf_len, now, nifty=None, vix=None, next
     geo = an_geometry(full, daily_done, feats, q, tf, ref)
     if geo is None:
         return done("NO TRADE", "no", "There is not enough price history to measure volatility (ATR) and place a stop.")
+    res["rr"] = geo["rr"]  # kept even when the plan is ruled out (plan stays None), so the scan table can show it; None = no chart level gives a target
 
     if float(full.Close.iloc[ref]) > geo["level"](ref):  # a chart pattern the scan first saw already broken out: find where that run began
         state, b = "triggered", ref

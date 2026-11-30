@@ -800,8 +800,10 @@ def analyze_all(rows, scan_tf, px):
         try:
             r["_a"] = run_analysis(r["Symbol"], scan_tf, r["_p"], px, earn=earn[r["Symbol"]])  # kept, so selecting the row needs no second analysis
             r["Setup score"] = setup_value(r["_a"])
+            rr_ = r["_a"]["plan"]["rr"] if r["_a"]["plan"] else r["_a"].get("rr")  # same number as the detail card; for ruled-out trades, the planned-entry value
+            r["Reward : risk"] = float("nan") if rr_ is None else float(rr_)
         except Exception:
-            r["_a"], r["Setup score"] = None, float("nan")
+            r["_a"], r["Setup score"], r["Reward : risk"] = None, float("nan"), float("nan")
     bar.empty()
 
 
@@ -1162,8 +1164,8 @@ if "Setup score" in view:  # two columns right after Confidence: the score, then
     packed_ = view["Setup score"]
     view["Trade"] = packed_.apply(lambda v_: "T" if v_ == v_ and v_ % 1 else "NT")  # no score (analysis stopped before scoring) counts as NT
     view["Setup score"] = packed_.apply(lambda v_: v_ if v_ != v_ else float(int(v_)))
-    cols_ = [c_ for c_ in view.columns if c_ not in ("Setup score", "Trade")]
-    cols_[cols_.index("Confidence") + 1:cols_.index("Confidence") + 1] = ["Setup score", "Trade"]
+    cols_ = [c_ for c_ in view.columns if c_ not in ("Setup score", "Trade", "Reward : risk")]
+    cols_[cols_.index("Confidence") + 1:cols_.index("Confidence") + 1] = ["Setup score", "Trade"] + (["Reward : risk"] if "Reward : risk" in view else [])
     view = view[cols_]
 ev = st.dataframe(view, hide_index=True, use_container_width=True, on_select="rerun", selection_mode="single-row",
                   column_config={"Price": st.column_config.NumberColumn(format="%.2f"),
@@ -1171,6 +1173,10 @@ ev = st.dataframe(view, hide_index=True, use_container_width=True, on_select="re
                                  "Setup score": st.column_config.NumberColumn(
                                      format="%d", help="Auto analysis score out of 100: how many weighted confirmations agree. Not the chance of winning. "
                                                        "Blank when the analysis stopped before scoring (for example a bearish pattern). Select a row for the full analysis."),
+                                 "Reward : risk": st.column_config.NumberColumn(
+                                     format="%.1f",
+                                     help="Reward divided by risk, from the planned entry to the target and the stop (2.0 means a 2:1 trade; at least 2 is required). "
+                                          "Shown even when the trade is ruled out. Blank when the analysis stopped early or no chart level gives a target."),
                                  "Trade": st.column_config.TextColumn(
                                      help="T = a trade plan exists (entry, stop, target; it may still be waiting for its breakout). "
                                           "NT = no trade: a rule ruled it out.")})
