@@ -1176,7 +1176,7 @@ ev = st.dataframe(view, hide_index=True, use_container_width=True, on_select="re
                                  "Reward : risk": st.column_config.NumberColumn(
                                      format="%.1f",
                                      help="Reward divided by risk, from the planned entry to the target and the stop (2.0 means a 2:1 trade; at least 2 is required). "
-                                          "Shown even when the trade is ruled out. Blank when the analysis stopped early or no chart level gives a target."),
+                                          "Shown for every row, trade or not. When no chart level pays 2:1, it is the reward up to the highest chart level above the entry (the best the chart offers). Blank only when no plan could be drawn: a bearish pattern, a bar that has not closed yet, or too little history."),
                                  "Trade": st.column_config.TextColumn(
                                      help="T = a trade plan exists (entry, stop, target; it may still be waiting for its breakout). "
                                           "NT = no trade: a rule ruled it out.")})

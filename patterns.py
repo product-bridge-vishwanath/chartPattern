@@ -925,6 +925,9 @@ def an_geometry(full, daily, feats, p, tf, r):
             target, target_why = None, ""
     t1 = first if (first is not None and target is not None and room >= 1 and first[0] < target - 1e-9) else None
     rr = None if target is None else (target - entry) / risk
+    # With no target, rr is None and the plan is ruled out. The scan table still wants a number: the reward to the highest chart level above
+    # entry, i.e. the best this chart offers (always under AN_MIN_RR here, or there would be a target).
+    rr_best = rr if rr is not None else ((max(z[0] for z in above) - entry) / risk if above else None)
     max_buy = None if target is None else min(trig + .5 * atr, (target + AN_MIN_RR * stop) / (1 + AN_MIN_RR))
     lo_s = stop - .5 * atr
     held = [z for z in support if z[1] >= lo_s and z[0] <= entry and (z[0] + z[1]) / 2 < entry]
@@ -946,7 +949,7 @@ def an_geometry(full, daily, feats, p, tf, r):
     cancel, cancel_what = float(low - .25 * atr), low_what
     return dict(level=level, level_what=level_what, trigger=trig, entry=entry, stop=float(stop), stop_why=stop_why, cancel=cancel,
                 cancel_what=cancel_what, risk=risk, atr=atr,
-                target=target, target_why=target_why, t1=None if t1 is None else (float(t1[0]), t1[2]), rr=rr, max_buy=max_buy,
+                target=target, target_why=target_why, t1=None if t1 is None else (float(t1[0]), t1[2]), rr=rr, rr_best=rr_best, max_buy=max_buy,
                 first=first, above=above, room=room, inside=inside, held=held, fails=fails)
 
 
@@ -1076,7 +1079,7 @@ def an_analyze(daily, tf, p, sdf_start, sdf_len, now, nifty=None, vix=None, next
     geo = an_geometry(full, daily_done, feats, q, tf, ref)
     if geo is None:
         return done("NO TRADE", "no", "There is not enough price history to measure volatility (ATR) and place a stop.")
-    res["rr"] = geo["rr"]  # kept even when the plan is ruled out (plan stays None), so the scan table can show it; None = no chart level gives a target
+    res["rr"] = geo["rr_best"]  # kept even when the plan is ruled out (plan stays None), so the scan table can show it for every row
 
     if float(full.Close.iloc[ref]) > geo["level"](ref):  # a chart pattern the scan first saw already broken out: find where that run began
         state, b = "triggered", ref
